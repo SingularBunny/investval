@@ -155,6 +155,47 @@ class TestAlignPandas:
         assert out["x"] == 11.0 and out["y"] == 22.0
 
 
+class TestPandasDtypesAndMasks:
+    def test_prepare_converts_nullable_and_integer_dtypes(self):
+        s = pd.Series([1.5, pd.NA], dtype="Float64", index=["a", "b"])
+        i = pd.Series([1, 2], dtype="Int64", index=["a", "b"])
+        df = pd.DataFrame({"x": pd.array([1, None], dtype="Int64")})
+        ps, pi, pdf = v.prepare(s, i, df)
+        assert ps.dtype == np.float64 and np.isnan(ps["b"])
+        assert pi.dtype == np.float64 and list(pi.index) == ["a", "b"]
+        assert (pdf.dtypes == np.float64).all() and np.isnan(pdf.loc[1, "x"])
+
+    def test_prepare_rejects_text_columns(self):
+        with pytest.raises(TypeError, match="rate must hold numbers"):
+            v.prepare(pd.Series(["x", "y"]), names=["rate"])
+
+    def test_domain_check_tolerates_pandas_na(self):
+        flags = pd.Series([True, pd.NA], dtype="boolean")
+        with iv.config_context(invalid="nan"):
+            mask = v.domain_check(flags, "msg")
+        assert mask is not None
+        assert v.domain_check(pd.Series([False, pd.NA], dtype="boolean"), "m") is None
+
+    def test_series_mask_on_dataframe_masks_columns(self):
+        # pandas arithmetic aligns a Series with the columns of a DataFrame.
+        result = pd.DataFrame({"X": [1.0, 2.0], "Y": [3.0, 4.0]}, index=["r1", "r2"])
+        out = v.apply_mask(result, pd.Series({"X": False, "Y": True}))
+        assert out["X"].tolist() == [1.0, 2.0]
+        assert out["Y"].isna().all()
+
+    def test_series_mask_on_dataframe_by_row_labels(self):
+        result = pd.DataFrame({"X": [1.0, 2.0], "Y": [3.0, 4.0]}, index=["r1", "r2"])
+        out = v.apply_mask(result, pd.Series({"r1": True, "r2": False}))
+        assert out.loc["r1"].isna().all()
+        assert out.loc["r2"].tolist() == [2.0, 4.0]
+
+    def test_pandas_mask_on_array_result(self):
+        out = v.apply_mask(
+            np.array([1.0, 2.0]), pd.Series([True, pd.NA], dtype="boolean")
+        )
+        assert np.isnan(out[0]) and out[1] == 2.0
+
+
 def test_check_option():
     assert v.check_option("a", "kind", ["a", "b"]) == "a"
     with pytest.raises(ValueError, match="kind must be one of"):

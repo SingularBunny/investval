@@ -52,9 +52,28 @@ def is_pandas(x: Any) -> bool:
     return isinstance(x, _PANDAS_TYPES)
 
 
-def _prepare_one(x: Any, name: str | None = None) -> Any:
-    if x is None or isinstance(x, _PANDAS_TYPES):
+def _float_pandas(x: Any, name: str | None) -> Any:
+    """Return a pandas object with float64 values, labels unchanged.
+
+    Integer columns and the nullable extension dtypes (``Float64``,
+    ``Int64``, ``boolean``) become ``float64``, with missing values as
+    ``nan``, so that comparisons inside formulas give plain booleans.
+    """
+    dtypes = [x.dtype] if isinstance(x, pd.Series) else list(x.dtypes)
+    if all(dtype == np.float64 for dtype in dtypes):
         return x
+    try:
+        return x.astype(np.float64)
+    except (TypeError, ValueError) as exc:
+        label = f"{name} " if name else ""
+        raise TypeError(f"{label}must hold numbers; got dtypes {dtypes}") from exc
+
+
+def _prepare_one(x: Any, name: str | None = None) -> Any:
+    if x is None:
+        return x
+    if isinstance(x, _PANDAS_TYPES):
+        return _float_pandas(x, name)
     if isinstance(x, numbers.Real) and not isinstance(x, np.ndarray):
         return np.float64(x)
     try:
@@ -131,8 +150,9 @@ def prepare(*args: Any, names: Sequence[str] | None = None) -> tuple[Any, ...]:
     -------
     tuple
         One coerced value per input: ``np.float64`` for scalars, ``float64``
-        arrays for sequences, pandas objects and ``None`` unchanged. Pandas
-        inputs are aligned on their labels with :func:`align_pandas`.
+        arrays for sequences, pandas objects with ``float64`` values and
+        their labels unchanged, ``None`` unchanged. Pandas inputs are aligned
+        on their labels with :func:`align_pandas`.
     """
     if names is None:
         coerced = [_prepare_one(a) for a in args]
@@ -190,7 +210,10 @@ def domain_check(invalid: Any, message: str) -> Any:
     ValueError
         If something is invalid and the policy is ``"raise"``.
     """
-    flags = np.asarray(invalid, dtype=bool)
+    if isinstance(invalid, _PANDAS_TYPES):
+        flags = invalid.to_numpy(dtype=bool, na_value=False)
+    else:
+        flags = np.asarray(invalid, dtype=bool)
     if not flags.any():
         return None
     policy = get_config()["invalid"]
@@ -215,17 +238,48 @@ def combine_masks(*masks: Any) -> Any:
     return combined
 
 
+def _frame_flags(result: pd.DataFrame, mask: Any) -> np.ndarray:
+    """Boolean array of the shape of ``result`` from a mask of any kind.
+
+    A Series mask follows pandas arithmetic: it labels the columns of the
+    table (a beta per asset), or its rows when its labels are the row
+    labels and not the column labels (a return per date).
+    """
+    if isinstance(mask, pd.DataFrame):
+        aligned = mask.reindex(index=result.index, columns=result.columns)
+        return aligned.to_numpy(dtype=bool, na_value=False)
+    if isinstance(mask, pd.Series):
+        labels = mask.index
+        by_rows = not labels.isin(result.columns).all() and bool(
+            labels.isin(result.index).all()
+        )
+        if by_rows:
+            flags = mask.reindex(result.index).to_numpy(dtype=bool, na_value=False)
+            return np.broadcast_to(flags[:, np.newaxis], result.shape)
+        flags = mask.reindex(result.columns).to_numpy(dtype=bool, na_value=False)
+        return np.broadcast_to(flags[np.newaxis, :], result.shape)
+    return np.broadcast_to(np.asarray(mask, dtype=bool), result.shape)
+
+
 def apply_mask(result: Any, mask: Any) -> Any:
     """Replace the elements flagged by ``mask`` with ``nan``."""
     if mask is None:
         return result
-    if isinstance(result, _PANDAS_TYPES):
-        if isinstance(mask, _PANDAS_TYPES):
+    if isinstance(result, pd.DataFrame):
+        return result.mask(_frame_flags(result, mask))
+    if isinstance(result, pd.Series):
+        if isinstance(mask, pd.Series):
+            flags = mask.reindex(result.index).to_numpy(dtype=bool, na_value=False)
+        elif isinstance(mask, pd.DataFrame):
             return result.mask(cast(Any, mask))
-        flags = np.broadcast_to(np.asarray(mask, dtype=bool), result.shape)
+        else:
+            flags = np.broadcast_to(np.asarray(mask, dtype=bool), result.shape)
         return result.mask(flags)
     arr = np.asarray(result, dtype=np.float64)
-    flags = np.asarray(mask, dtype=bool)
+    if isinstance(mask, _PANDAS_TYPES):
+        flags = mask.to_numpy(dtype=bool, na_value=False)
+    else:
+        flags = np.asarray(mask, dtype=bool)
     return np.where(flags, np.nan, arr)
 
 
