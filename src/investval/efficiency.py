@@ -3,7 +3,7 @@ r"""Tests of market efficiency (book chapter 6).
 A market is efficient when its price is an unbiased estimate of the true
 value of an investment: prices can be wrong, but not predictably so, and no
 group of investors can consistently earn more than the return that
-compensates for risk once transaction costs are paid. An *excess* (or
+compensates for risk once transaction costs are paid [1]_. An *excess* (or
 *abnormal*) return is the actual return minus the return expected from a
 risk and return model, so a test based on excess returns is a joint test of
 the market and of that model; tests of predictability (serial correlation,

@@ -1,7 +1,7 @@
 r"""Estimating growth (book chapter 11).
 
 Growth is the input that moves a valuation most, and the book gives three
-ways to estimate it.
+ways to estimate it [1]_.
 
 * **Historical growth.** :class:`HistoricalGrowth` learns arithmetic and
   geometric average growth rates and the growth implied by linear and
