@@ -30,6 +30,7 @@ from ._config import get_config
 from .exceptions import InvalidInputWarning
 
 __all__ = [
+    "align_pandas",
     "apply_elementwise",
     "apply_mask",
     "as_1d",
@@ -66,6 +67,56 @@ def _prepare_one(x: Any, name: str | None = None) -> Any:
         ) from exc
 
 
+def _same_axes(x: Any, reference: Any) -> bool:
+    if isinstance(x, pd.Series):
+        return bool(x.index.equals(reference.index))
+    return bool(x.index.equals(reference.index) and x.columns.equals(reference.columns))
+
+
+def align_pandas(*args: Any) -> tuple[Any, ...]:
+    """Align the pandas inputs among ``args`` on their labels.
+
+    DataFrames are aligned with DataFrames and, when no DataFrame is among
+    the inputs, Series with Series, by an outer join: the rule pandas
+    arithmetic follows. Labels missing from one input give ``nan`` there.
+    When a DataFrame is present, Series are left alone: next to a table a
+    Series may label either its rows (a market return per date) or its
+    columns (a beta per asset), and only the formula knows which. Other
+    inputs pass through unchanged.
+
+    Formulas that compute on raw arrays (``np.where``, ``np.asarray``,
+    loops) pair their inputs by position; aligning first keeps them paired
+    by label. :func:`prepare` and :func:`apply_elementwise` call this, so
+    most formulas need not.
+
+    Parameters
+    ----------
+    *args : object
+        Inputs of a formula.
+
+    Returns
+    -------
+    tuple
+        The inputs, with pandas objects reindexed to the union of their
+        labels. When all pandas inputs already share their labels, they are
+        returned unchanged.
+    """
+    out = list(args)
+    has_frame = any(isinstance(a, pd.DataFrame) for a in out)
+    for kind in (pd.DataFrame,) if has_frame else (pd.Series,):
+        positions = [k for k, a in enumerate(out) if isinstance(a, kind)]
+        if len(positions) < 2:
+            continue
+        first = out[positions[0]]
+        if all(_same_axes(out[k], first) for k in positions[1:]):
+            continue
+        for k in positions[1:]:
+            first, _ = first.align(out[k], join="outer")
+        for k in positions:
+            out[k] = out[k].reindex_like(first)
+    return tuple(out)
+
+
 def prepare(*args: Any, names: Sequence[str] | None = None) -> tuple[Any, ...]:
     """Coerce numeric inputs for computation without losing pandas labels.
 
@@ -80,11 +131,14 @@ def prepare(*args: Any, names: Sequence[str] | None = None) -> tuple[Any, ...]:
     -------
     tuple
         One coerced value per input: ``np.float64`` for scalars, ``float64``
-        arrays for sequences, pandas objects and ``None`` unchanged.
+        arrays for sequences, pandas objects and ``None`` unchanged. Pandas
+        inputs are aligned on their labels with :func:`align_pandas`.
     """
     if names is None:
-        return tuple(_prepare_one(a) for a in args)
-    return tuple(_prepare_one(a, n) for a, n in zip(args, names, strict=True))
+        coerced = [_prepare_one(a) for a in args]
+    else:
+        coerced = [_prepare_one(a, n) for a, n in zip(args, names, strict=True)]
+    return align_pandas(*coerced)
 
 
 def finalize(x: Any) -> Any:
@@ -213,6 +267,7 @@ def apply_elementwise(
     finding. Pandas labels of the inputs are preserved through
     :func:`wrap_like`.
     """
+    args = align_pandas(*args)
     arrays = np.broadcast_arrays(*(np.asarray(a, dtype=np.float64) for a in args))
     shape = arrays[0].shape if arrays else ()
     out: np.ndarray = np.empty(shape, dtype=otype)

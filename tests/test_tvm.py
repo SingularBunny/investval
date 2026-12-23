@@ -109,6 +109,13 @@ class TestAnnuities:
         fv = tvm.annuity_future_value(1.0, r, n)
         assert fv == pytest.approx(pv * (1 + r) ** n, rel=1e-9)
 
+    def test_annuity_pairs_series_by_label(self):
+        rate = pd.Series({"B": 0.10, "A": 0.05})
+        n = pd.Series({"A": 1.0, "B": 30.0})
+        out = tvm.annuity_present_value(1.0, rate, n)
+        assert out["A"] == pytest.approx(1 / 1.05)
+        assert out["B"] == pytest.approx(tvm.annuity_present_value(1.0, 0.10, 30))
+
     def test_annuity_series_rates(self):
         r = pd.Series([0.05, 0.10], index=["a", "b"])
         out = tvm.annuity_present_value(100.0, r, 3)

@@ -112,6 +112,49 @@ class TestDomainCheck:
         assert v.combine_masks(s, np.array([False, True])).tolist() == [True, True]
 
 
+class TestAlignPandas:
+    def test_same_labels_pass_through(self):
+        a = pd.Series([1.0, 2.0], index=["x", "y"])
+        b = pd.Series([3.0, 4.0], index=["x", "y"])
+        out_a, out_b, c = v.align_pandas(a, b, 5.0)
+        assert out_a is a and out_b is b and c == 5.0
+
+    def test_reordered_labels_pair_by_label(self):
+        a = pd.Series([1.0, 2.0], index=["x", "y"])
+        b = pd.Series([40.0, 30.0], index=["y", "x"])
+        out_a, out_b = v.align_pandas(a, b)
+        assert out_a["x"] == 1.0 and out_b["x"] == 30.0
+        assert list(out_a.index) == list(out_b.index)
+
+    def test_outer_join_gives_nan(self):
+        a = pd.Series([1.0], index=["x"])
+        b = pd.Series([2.0], index=["y"])
+        out_a, out_b = v.align_pandas(a, b)
+        assert list(out_a.index) == ["x", "y"]
+        assert np.isnan(out_a["y"]) and np.isnan(out_b["x"])
+
+    def test_dataframes(self):
+        a = pd.DataFrame({"c1": [1.0]}, index=["r1"])
+        b = pd.DataFrame({"c2": [2.0]}, index=["r1"])
+        out_a, _ = v.align_pandas(a, b)
+        assert list(out_a.columns) == ["c1", "c2"] and np.isnan(out_a.loc["r1", "c2"])
+
+    def test_series_next_to_a_dataframe_are_left_alone(self):
+        frame = pd.DataFrame({"A": [0.02, 0.01]}, index=["d1", "d2"])
+        per_row = pd.Series([0.01, -0.01], index=["d1", "d2"])
+        per_column = pd.Series({"A": 1.0})
+        out = v.align_pandas(frame, per_row, per_column)
+        assert out[1] is per_row and out[2] is per_column
+
+    def test_prepare_and_apply_elementwise_align(self):
+        a = pd.Series([1.0, 2.0], index=["x", "y"])
+        b = pd.Series([20.0, 10.0], index=["y", "x"])
+        pa, pb = v.prepare(a, b)
+        assert pb["x"] == 10.0 and list(pa.index) == list(pb.index)
+        out = v.apply_elementwise(lambda p, q: p + q, a, b)
+        assert out["x"] == 11.0 and out["y"] == 22.0
+
+
 def test_check_option():
     assert v.check_option("a", "kind", ["a", "b"]) == "a"
     with pytest.raises(ValueError, match="kind must be one of"):
