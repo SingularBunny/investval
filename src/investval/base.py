@@ -266,12 +266,12 @@ class RegressorMixin:
         float
             :math:`R^2 = 1 - SS_{res} / SS_{tot}`; 1.0 is a perfect fit.
         """
-        y_true = np.asarray(y, dtype=float).ravel()
-        y_pred = np.asarray(self.predict(X), dtype=float).ravel()  # type: ignore[attr-defined]
+        y_true = np.asarray(y, dtype=np.float64).ravel()
+        y_pred = np.asarray(self.predict(X), dtype=np.float64).ravel()  # type: ignore[attr-defined]
         w = (
             np.ones_like(y_true)
             if sample_weight is None
-            else np.asarray(sample_weight, dtype=float)
+            else np.asarray(sample_weight, dtype=np.float64)
         )
         mean = np.average(y_true, weights=w)
         ss_res = float(np.sum(w * (y_true - y_pred) ** 2))

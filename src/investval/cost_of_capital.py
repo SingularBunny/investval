@@ -385,7 +385,9 @@ def _lookup(interest_coverage: Any, table: str | pd.DataFrame, column: str) -> A
     out = values[positions]
     nan = np.isnan(cov)
     if column == "rating":
-        out = np.where(nan, None, out).astype(object)
+        out = np.array(out, dtype=object, ndmin=1)
+        out[np.atleast_1d(nan)] = None
+        out = out.reshape(np.shape(cov))
     else:
         out = np.where(nan, np.nan, out.astype(np.float64))
     if isinstance(interest_coverage, pd.Series):

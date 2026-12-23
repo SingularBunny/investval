@@ -21,7 +21,7 @@ from __future__ import annotations
 import numbers
 import warnings
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -167,7 +167,7 @@ def apply_mask(result: Any, mask: Any) -> Any:
         return result
     if isinstance(result, _PANDAS_TYPES):
         if isinstance(mask, _PANDAS_TYPES):
-            return result.mask(mask)
+            return result.mask(cast(Any, mask))
         flags = np.broadcast_to(np.asarray(mask, dtype=bool), result.shape)
         return result.mask(flags)
     arr = np.asarray(result, dtype=np.float64)
@@ -215,7 +215,7 @@ def apply_elementwise(
     """
     arrays = np.broadcast_arrays(*(np.asarray(a, dtype=np.float64) for a in args))
     shape = arrays[0].shape if arrays else ()
-    out = np.empty(shape, dtype=otype)
+    out: np.ndarray = np.empty(shape, dtype=otype)
     for idx in np.ndindex(shape):
         out[idx] = func(*(float(a[idx]) for a in arrays))
     return wrap_like(out, *args)
@@ -231,8 +231,10 @@ def check_random_state(seed: Any) -> np.random.Generator:
         generators are returned as is. Mirrors scikit-learn's
         ``random_state`` convention, but returns the modern ``Generator``.
     """
-    if seed is None or isinstance(seed, numbers.Integral):
-        return np.random.default_rng(seed)
+    if seed is None:
+        return np.random.default_rng()
+    if isinstance(seed, numbers.Integral):
+        return np.random.default_rng(int(seed))
     if isinstance(seed, np.random.Generator):
         return seed
     if isinstance(seed, np.random.RandomState):

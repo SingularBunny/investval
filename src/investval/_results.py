@@ -114,12 +114,12 @@ class Result:
         scalars = {k: v for k, v in items.items() if _is_scalar(v)}
         if scalars:
             frame = pd.Series(scalars, dtype=object).to_frame("value")
-            parts.append(frame._repr_html_())
+            parts.append(frame.to_html())
         for key, value in items.items():
             if isinstance(value, pd.DataFrame):
-                parts.append(f"<p><code>{key}</code></p>{value._repr_html_()}")
+                parts.append(f"<p><code>{key}</code></p>{value.to_html(max_rows=60)}")
             elif isinstance(value, pd.Series):
                 parts.append(
-                    f"<p><code>{key}</code></p>{value.to_frame()._repr_html_()}"
+                    f"<p><code>{key}</code></p>{value.to_frame().to_html(max_rows=60)}"
                 )
         return "\n".join(parts)
