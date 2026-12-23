@@ -1,9 +1,21 @@
 """Reference tables printed in the book.
 
-Each loader returns a :class:`pandas.DataFrame` whose ``attrs`` dictionary
-records where the numbers come from (``source``) and the date they describe
-(``as_of``). The book's tables describe markets at the start of 2011; they
-reproduce the worked examples but are not current market data.
+Each loader returns a fresh :class:`pandas.DataFrame` whose ``attrs``
+dictionary records where the numbers come from (``source``) and the date
+they describe (``as_of``). The book's tables describe markets at the start
+of 2011; they reproduce the worked examples but are not current market
+data. Functions that use a table take it as a parameter, so current data
+can be passed instead.
+
+=======================================  ========  ===================================
+Loader                                   Table     Content
+=======================================  ========  ===================================
+:func:`load_historical_premiums_us`      7.3       US equity risk premiums, 1928-2010
+:func:`load_historical_premiums_global`  7.4       premiums in 19 markets, 1900-2010
+:func:`load_country_default_spreads`     7.5       sovereign ratings and spreads, 2011
+:func:`load_bond_default_spreads`        7.6       corporate spreads by rating, 2011
+:func:`load_rating_table`                8.1, 8.2  coverage ratios to ratings, 2011
+=======================================  ========  ===================================
 """
 
 from __future__ import annotations
@@ -13,8 +25,20 @@ from importlib import resources
 import pandas as pd
 
 from .._validation import check_option
+from ._chapter7 import (
+    load_bond_default_spreads,
+    load_country_default_spreads,
+    load_historical_premiums_global,
+    load_historical_premiums_us,
+)
 
-__all__ = ["load_rating_table"]
+__all__ = [
+    "load_bond_default_spreads",
+    "load_country_default_spreads",
+    "load_historical_premiums_global",
+    "load_historical_premiums_us",
+    "load_rating_table",
+]
 
 _RATING_SOURCE = (
     "A. Damodaran, Investment Valuation, 3rd ed. (Wiley, 2012), ch. 8, "
