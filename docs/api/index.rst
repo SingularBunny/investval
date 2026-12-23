@@ -30,9 +30,15 @@ Modules
    :recursive:
 
    tvm
+   accounting
+   cashflows
+   risk
+   efficiency
+   rates
    cost_of_capital
-   options
+   growth
    dcf
+   options
    datasets
    base
    exceptions

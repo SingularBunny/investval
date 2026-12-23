@@ -42,6 +42,7 @@ It is built in the image of NumPy, pandas and scikit-learn:
    user_guide/index
    api/index
    book_map
+   book_errata
    glossary
    development/index
 
@@ -56,6 +57,8 @@ Where to go next
     Every function and class, with parameters, formulas and references.
 :doc:`book_map`
     Which module implements which chapter of the book.
+:doc:`book_errata`
+    Where the book's printed numbers differ from exact computation, and why.
 :doc:`glossary`
     English names used in the code next to the Russian terms of the
     translation.

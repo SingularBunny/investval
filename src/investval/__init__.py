@@ -13,7 +13,21 @@ from chapters to modules.
 
 from importlib.metadata import PackageNotFoundError, version
 
-from . import base, cost_of_capital, datasets, dcf, exceptions, options, tvm
+from . import (
+    accounting,
+    base,
+    cashflows,
+    cost_of_capital,
+    datasets,
+    dcf,
+    efficiency,
+    exceptions,
+    growth,
+    options,
+    rates,
+    risk,
+    tvm,
+)
 from ._config import config_context, get_config, set_config
 
 try:
@@ -23,14 +37,20 @@ except PackageNotFoundError:  # pragma: no cover - running from a source tree
 
 __all__ = [
     "__version__",
+    "accounting",
     "base",
+    "cashflows",
     "config_context",
     "cost_of_capital",
     "datasets",
     "dcf",
+    "efficiency",
     "exceptions",
     "get_config",
+    "growth",
     "options",
+    "rates",
+    "risk",
     "set_config",
     "tvm",
 ]

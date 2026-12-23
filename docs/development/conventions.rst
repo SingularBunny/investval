@@ -51,6 +51,15 @@ Use the helpers of :mod:`investval._validation`:
     objects and ``None`` untouched. Call it first.
 ``finalize(result)``
     Turns 0-d results into Python scalars. Call it last.
+``align_pandas(*args)``
+    Aligns pandas inputs on their labels by an outer join, as pandas
+    arithmetic does: Series with Series when no DataFrame is among the
+    inputs (next to a DataFrame a Series may label either its rows or its
+    columns, so only the formula can decide), DataFrames with DataFrames.
+    ``prepare`` and ``apply_elementwise`` call it; call it yourself only for
+    inputs that do not go through them. A label mismatch that is a
+    structural error, such as portfolio weights against a covariance
+    matrix, raises instead.
 ``wrap_like(result_array, *inputs)``
     Re-attaches the labels of a pandas input when the computation had to go
     through raw arrays (``np.where``, loops, ``np.asarray``).
@@ -61,7 +70,8 @@ Use the helpers of :mod:`investval._validation`:
     Converts a per-period sequence to a 1-D array and returns the Series
     index (years) when there is one.
 
-``np.where``, ``np.asarray`` and Python ``float()`` drop pandas labels;
+Never pair pandas inputs by position. ``np.where``, ``np.asarray`` and
+Python ``float()`` drop pandas labels;
 arithmetic operators and NumPy/SciPy ufuncs (``np.exp``, ``np.log``,
 ``scipy.special.ndtr``) keep them.
 
@@ -184,8 +194,35 @@ Use these names; add new ones to this table in the same style.
      - ``probability`` or ``probability_of_<event>``
    * - random seed
      - ``random_state`` (int, Generator or None)
+   * - revenue, net income
+     - ``revenue``, ``net_income``
+   * - interest expense; interest rate on debt
+     - ``interest_expense``; ``interest_rate``
+   * - invested capital (book debt + equity − cash)
+     - ``invested_capital``
+   * - net new debt (issued minus repaid)
+     - ``net_borrowing``
+   * - share of reinvestment financed with debt
+     - ``debt_ratio`` (book values, FCFE models)
+   * - equity reinvestment rate
+     - ``equity_reinvestment_rate``
+   * - sales-to-capital ratio
+     - ``sales_to_capital``
+   * - growth in the first year; length of a transition
+     - ``initial_growth``; ``n_transition_years``
+   * - level of a stock index; its cash yield
+     - ``index_level``; ``cash_yield``
+   * - company exposure to country risk (λ)
+     - ``country_lambda``
+   * - lattice steps; option type; exercise style
+     - ``n_steps``; ``kind`` (``"call"``/``"put"``); ``style`` (``"european"``/``"american"``)
+   * - value of the firm; face value of debt
+     - ``firm_value``; ``debt_face_value``
+   * - an empirical table
+     - ``table`` (a name of a book table or a DataFrame)
 
 Abbreviations allowed in names: ``eps``, ``dps``, ``ebit``, ``ebitda``,
+``fifo``, ``lifo``, ``nol``,
 ``fcff``, ``fcfe``, ``roe``, ``roc``, ``roa``, ``capex``, ``nol``, ``wacc``,
 ``apv``, ``ddm``, ``npv``, ``irr``, ``eva``, ``cfroi``, ``pe``, ``peg``,
 ``pbv``, ``ps``, ``ev``. Everything else is spelled out.
@@ -226,7 +263,8 @@ derived from :class:`investval._results.Result`::
         high_growth_payout: float
 
 The base class provides ``to_dict``, ``to_series``, ``summary``, a readable
-``repr`` and an HTML view in Jupyter. Discounted cash flow models build on
+``repr`` and an HTML view in Jupyter; a subclass therefore has no fields
+named ``to_dict``, ``to_series`` or ``summary``. Discounted cash flow models build on
 :func:`investval.dcf.discount_cash_flows`, which returns a
 :class:`~investval.dcf.DCFResult` with the projection table; model results
 extend it with model-specific fields and projection columns.
