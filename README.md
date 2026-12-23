@@ -123,9 +123,18 @@ Modules follow the chapters of the book ([full map](docs/book_map.rst)):
 | `cost_of_capital` | 8 | regression and bottom-up betas, synthetic ratings, cost of debt, WACC |
 | `cashflows` | 10 | taxes with loss carryforwards, reinvestment, free cash flow to the firm |
 | `growth` | 11 | historical, analyst and fundamental growth; revenue-driven projections |
-| `dcf` | 12-16, 34 | terminal value, dividend discount and FCFE models, the DCF engine |
+| `dcf` | 12-16, 34 | terminal value; dividend, FCFE and FCFF models; APV; optimal capital structure; value per share; choosing the model |
+| `multiples` | 17-20 | fundamental PE, PBV, PS and EV multiples, comparables, statistics, regressions |
+| `financial_services` | 21 | banks and insurers: excess return model, regulatory capital, relative valuation |
+| `negative_earnings` | 22 | normalised earnings, probability of distress, distress-adjusted value |
+| `young_firms` | 23 | revenue-driven DCF with failure risk, the venture capital method |
+| `private_firms` | 24 | total beta, illiquidity discounts, private transactions and IPOs, control |
+| `acquisitions` | 25 | value of control, synergy, LBOs, exchange ratios, acquisition premiums |
+| `real_estate`, `other_assets` | 26, 27 | property DCF, cap rates, hedonic regressions; franchises, key persons, collectibles |
 | `options` | 5, 28-30 | Black-Scholes, binomial trees, real options, equity as a call |
-| `datasets` | 7, 8 | the book's reference tables, with their source and date |
+| `enhancement` | 31, 32 | value drivers, EVA, CFROI, restructuring choices |
+| `probabilistic` | 33 | scenario analysis, decision trees, Monte Carlo simulation |
+| `datasets` | 7, 8 | the book's reference tables, with their source and date (and a catalogue of all tables) |
 
 The numbers in `datasets` describe markets at the start of 2011: they reproduce the book's
 examples, but are not current market data. Every function that uses a table accepts your

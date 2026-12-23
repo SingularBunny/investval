@@ -22,8 +22,11 @@ Configuration
    set_config
    config_context
 
-Modules
-=======
+Foundations
+===========
+
+Discounting, financial statements, risk and the inputs of every discount rate
+(chapters 2-11).
 
 .. autosummary::
    :toctree: generated
@@ -37,8 +40,60 @@ Modules
    rates
    cost_of_capital
    growth
+
+Valuation models
+================
+
+Discounted cash flow models (chapters 12-16 and 34), relative valuation
+(chapters 17-20) and option pricing with its applications (chapters 5 and
+28-30).
+
+.. autosummary::
+   :toctree: generated
+   :recursive:
+
    dcf
+   multiples
    options
+
+Special cases
+=============
+
+Firms and assets the standard models do not fit (chapters 21-27).
+
+.. autosummary::
+   :toctree: generated
+   :recursive:
+
+   financial_services
+   negative_earnings
+   young_firms
+   private_firms
+   acquisitions
+   real_estate
+   other_assets
+
+Value enhancement and uncertainty
+=================================
+
+Chapters 31-33.
+
+.. autosummary::
+   :toctree: generated
+   :recursive:
+
+   enhancement
+   probabilistic
+
+Infrastructure
+==============
+
+Reference tables, the estimator base classes and the exceptions.
+
+.. autosummary::
+   :toctree: generated
+   :recursive:
+
    datasets
    base
    exceptions

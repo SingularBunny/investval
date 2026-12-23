@@ -3,9 +3,11 @@
 Each loader returns a fresh :class:`pandas.DataFrame` whose ``attrs``
 dictionary records where the numbers come from (``source``) and the date
 they describe (``as_of``). The book's tables describe markets at the start
-of 2011; they reproduce the worked examples but are not current market
-data. Functions that use a table take it as a parameter, so current data
-can be passed instead.
+of 2011 or earlier; they reproduce the worked examples but are not current
+market data. Functions that use a table take it as a parameter, so current
+data can be passed instead.
+
+Tables used across chapters live here:
 
 =======================================  ========  ===================================
 Loader                                   Table     Content
@@ -16,6 +18,28 @@ Loader                                   Table     Content
 :func:`load_bond_default_spreads`        7.6       corporate spreads by rating, 2011
 :func:`load_rating_table`                8.1, 8.2  coverage ratios to ratings, 2011
 =======================================  ========  ===================================
+
+Tables that serve one chapter live next to the functions that use them:
+
+==============================================================  =====  ==========================================
+Function                                                        Ch.    Content
+==============================================================  =====  ==========================================
+:func:`investval.dcf.load_rating_table_2009`                    15     coverage ratios to ratings, 2009 (Disney)
+:func:`investval.dcf.rating_default_probability`                15     default probability by rating (table 15.2)
+:func:`investval.multiples.market_multiple_statistics`          18-20  distributions of multiples, January 2011
+:func:`investval.multiples.price_of_growth_us`                  18     price of growth in the US, 2000-2011
+:func:`investval.multiples.published_regressions`               17-20  the book's regressions of multiples
+:func:`investval.financial_services.load_us_insurers`           21     PE and fundamentals of US insurers, 2011
+:func:`investval.financial_services.load_european_banks`        21     PBV and fundamentals of European banks
+:func:`investval.negative_earnings.load_default_probabilities`  22     cumulative default rates (table 22.1)
+:func:`investval.young_firms.load_firm_survival_rates`          23     survival of new firms (table 23.1)
+:func:`investval.young_firms.load_life_cycle_stages`            23     valuation issues over the life cycle
+:func:`investval.private_firms.load_restricted_stock_studies`   24     discounts on restricted stock
+:func:`investval.real_estate.asset_class_returns`               26     returns of real estate and securities
+:func:`investval.real_estate.asset_class_correlations`          26     correlations of real estate (table 26.2)
+:func:`investval.other_assets.art_returns`                      27     returns on art and stocks (table 27.1)
+:func:`investval.other_assets.art_correlations`                 27     correlations of art (table 27.2)
+==============================================================  =====  ==========================================
 """
 
 from __future__ import annotations
