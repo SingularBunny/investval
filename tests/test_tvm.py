@@ -93,6 +93,19 @@ class TestAnnuities:
         assert tvm.annuity_present_value(10.0, 0.0, 5) == pytest.approx(50.0)
         assert tvm.annuity_future_value(10.0, 0.0, 5) == pytest.approx(50.0)
 
+    def test_precision_near_a_zero_rate(self):
+        # (1 - (1 + r)^-n) / r loses every digit when 1 + r rounds to 1.
+        assert tvm.annuity_present_value(1.0, 1e-45, 5) == pytest.approx(5.0)
+        assert tvm.annuity_future_value(1.0, 1e-45, 5) == pytest.approx(5.0)
+        # sum (1 + r)^-t for t = 1..10 is 10 - 55 r + O(r^2).
+        assert tvm.annuity_present_value(1.0, 1e-12, 10) == pytest.approx(
+            10.0 - 55e-12, rel=1e-14
+        )
+        assert tvm.growing_annuity_present_value(
+            1.0, 0.05 + 1e-14, 0.05, 10
+        ) == pytest.approx(10 / 1.05, rel=1e-9)
+        assert tvm.bond_price(100.0, 0.125, 1e-45, 1) == pytest.approx(112.5)
+
     def test_annuity_due(self):
         ordinary = tvm.annuity_present_value(100.0, 0.08, 5)
         due = tvm.annuity_present_value(100.0, 0.08, 5, due=True)

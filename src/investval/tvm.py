@@ -276,7 +276,8 @@ def annuity_present_value(
         factor = np.where(
             np.asarray(r) == 0.0,
             np.asarray(n, dtype=np.float64),
-            (1.0 - (1.0 + np.asarray(r)) ** -np.asarray(n)) / np.asarray(r),
+            # -expm1(-n log1p(r)) / r keeps full precision as r -> 0.
+            -np.expm1(-np.asarray(n) * np.log1p(np.asarray(r))) / np.asarray(r),
         )
         if due:
             factor = factor * (1.0 + np.asarray(r))
@@ -322,7 +323,7 @@ def annuity_future_value(
         factor = np.where(
             np.asarray(r) == 0.0,
             np.asarray(n, dtype=np.float64),
-            ((1.0 + np.asarray(r)) ** np.asarray(n) - 1.0) / np.asarray(r),
+            np.expm1(np.asarray(n) * np.log1p(np.asarray(r))) / np.asarray(r),
         )
         if due:
             factor = factor * (1.0 + np.asarray(r))
@@ -416,7 +417,9 @@ def growing_annuity_present_value(
         factor = np.where(
             rr == gg,
             nn / (1.0 + rr),
-            (1.0 - ((1.0 + gg) / (1.0 + rr)) ** nn) / (rr - gg),
+            # (1 + g)/(1 + r) = 1 + (g - r)/(1 + r); g - r is exact, so this
+            # keeps full precision when r is close to g.
+            -np.expm1(nn * np.log1p((gg - rr) / (1.0 + rr))) / (rr - gg),
         )
         result = p * _like(factor, r, g, n)
     return finalize(apply_mask(result, mask))

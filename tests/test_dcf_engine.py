@@ -58,3 +58,11 @@ def test_non_finite_terminal_value():
     with iv.config_context(invalid="nan"):
         res = discount_cash_flows([1.0], 0.1, terminal_value=np.inf)
     assert np.isnan(res.value)
+
+
+def test_nan_terminal_value_propagates_without_a_second_warning():
+    # A model that already flagged its stable-growth inputs passes nan on;
+    # the engine must not raise or warn about it again.
+    res = discount_cash_flows([1.0], 0.1, terminal_value=np.nan)
+    assert np.isnan(res.value) and np.isnan(res.pv_terminal_value)
+    assert res.pv_cash_flows == pytest.approx(1 / 1.1)

@@ -73,7 +73,9 @@ def discount_cash_flows(
         :func:`investval.tvm.cumulative_discount_factors`).
     terminal_value : float, default 0.0
         Value at the end of period n of the cash flows after period n. It is
-        discounted with the end-of-period factor of period n.
+        discounted with the end-of-period factor of period n. ``nan`` (a
+        missing value) propagates to the result; an infinite value is
+        invalid.
     mid_year : bool, default False
         Discount forecast cash flows from the middle of each period. The
         terminal value is always discounted from the end of period n.
@@ -118,7 +120,10 @@ def discount_cash_flows(
     )
     pv = flows * factors
     tv = float(terminal_value)
-    mask = domain_check(not np.isfinite(tv), "terminal_value must be finite")
+    # A nan terminal value is a missing input (often because a model already
+    # flagged its stable-growth inputs) and propagates; an infinite one is
+    # an invalid input.
+    mask = domain_check(np.isinf(tv), "terminal_value must be finite")
     pv_tv = tv * float(end_factors[-1]) if n else tv
     if mask is not None:
         pv_tv = float("nan")
