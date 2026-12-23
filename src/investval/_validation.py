@@ -1,0 +1,242 @@
+"""Input coercion, domain checks and output finalisation.
+
+Every public formula in investval follows the "same kind in, same kind out"
+rule (see ``docs/development/conventions.rst``):
+
+* Python scalars become :class:`numpy.float64` for the computation and a
+  Python :class:`float` on output;
+* lists, tuples and arrays become ``float64`` arrays;
+* :class:`pandas.Series` and :class:`pandas.DataFrame` pass through untouched,
+  so their labels survive the arithmetic (NumPy ufuncs dispatch to pandas via
+  ``__array_ufunc__``, NEP 13).
+
+Value-domain problems in vectorised formulas (a growth rate above the
+discount rate, a negative volatility) go through :func:`domain_check`, which
+applies the ``invalid`` policy from :func:`investval.set_config`. Structural
+problems (wrong shape, unknown option string, wrong type) always raise.
+"""
+
+from __future__ import annotations
+
+import numbers
+import warnings
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from ._config import get_config
+from .exceptions import InvalidInputWarning
+
+__all__ = [
+    "apply_elementwise",
+    "apply_mask",
+    "as_1d",
+    "check_option",
+    "check_random_state",
+    "combine_masks",
+    "domain_check",
+    "finalize",
+    "is_pandas",
+    "prepare",
+    "wrap_like",
+]
+
+_PANDAS_TYPES = (pd.Series, pd.DataFrame)
+
+
+def is_pandas(x: Any) -> bool:
+    """Return True if ``x`` is a pandas Series or DataFrame."""
+    return isinstance(x, _PANDAS_TYPES)
+
+
+def _prepare_one(x: Any, name: str | None = None) -> Any:
+    if x is None or isinstance(x, _PANDAS_TYPES):
+        return x
+    if isinstance(x, numbers.Real) and not isinstance(x, np.ndarray):
+        return np.float64(x)
+    try:
+        return np.asarray(x, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        label = f"{name} " if name else ""
+        raise TypeError(
+            f"{label}must be a number, an array of numbers or a pandas object; "
+            f"got {type(x).__name__}"
+        ) from exc
+
+
+def prepare(*args: Any, names: Sequence[str] | None = None) -> tuple[Any, ...]:
+    """Coerce numeric inputs for computation without losing pandas labels.
+
+    Parameters
+    ----------
+    *args : scalar, array_like, pandas object or None
+        Inputs of a formula.
+    names : sequence of str, optional
+        Parameter names used in error messages.
+
+    Returns
+    -------
+    tuple
+        One coerced value per input: ``np.float64`` for scalars, ``float64``
+        arrays for sequences, pandas objects and ``None`` unchanged.
+    """
+    if names is None:
+        return tuple(_prepare_one(a) for a in args)
+    return tuple(_prepare_one(a, n) for a, n in zip(args, names, strict=True))
+
+
+def finalize(x: Any) -> Any:
+    """Turn 0-d results into Python scalars; leave everything else alone."""
+    if isinstance(x, _PANDAS_TYPES):
+        return x
+    if isinstance(x, np.ndarray):
+        return x.item() if x.ndim == 0 else x
+    if isinstance(x, np.generic):
+        return x.item()
+    return x
+
+
+def wrap_like(result: Any, *inputs: Any, name: Any = None) -> Any:
+    """Re-attach pandas labels to a NumPy result computed from ``inputs``.
+
+    The labels of the first pandas input whose shape equals the shape of
+    ``result`` are used. Without such an input the result is finalised with
+    :func:`finalize`.
+    """
+    arr = np.asarray(result)
+    for x in inputs:
+        if isinstance(x, pd.Series) and arr.shape == x.shape:
+            return pd.Series(arr, index=x.index, name=x.name if name is None else name)
+        if isinstance(x, pd.DataFrame) and arr.shape == x.shape:
+            return pd.DataFrame(arr, index=x.index, columns=x.columns)
+    return finalize(arr)
+
+
+def domain_check(invalid: Any, message: str) -> Any:
+    """Apply the configured ``invalid`` policy to a boolean mask.
+
+    Parameters
+    ----------
+    invalid : bool, array_like of bool or pandas object
+        True where the inputs fall outside the formula's domain.
+    message : str
+        Human-readable description of the violated condition, for example
+        ``"discount_rate must be greater than growth"``.
+
+    Returns
+    -------
+    mask or None
+        ``None`` when nothing is invalid; otherwise ``invalid`` itself, to be
+        passed to :func:`apply_mask` once the result is computed.
+
+    Raises
+    ------
+    ValueError
+        If something is invalid and the policy is ``"raise"``.
+    """
+    flags = np.asarray(invalid, dtype=bool)
+    if not flags.any():
+        return None
+    policy = get_config()["invalid"]
+    if policy == "raise":
+        raise ValueError(message)
+    if policy == "warn":
+        warnings.warn(message, InvalidInputWarning, stacklevel=3)
+    return invalid
+
+
+def combine_masks(*masks: Any) -> Any:
+    """Combine masks returned by :func:`domain_check` with logical OR."""
+    present = [m for m in masks if m is not None]
+    if not present:
+        return None
+    combined = present[0]
+    for m in present[1:]:
+        if isinstance(combined, _PANDAS_TYPES) or isinstance(m, _PANDAS_TYPES):
+            combined = combined | m
+        else:
+            combined = np.logical_or(combined, m)
+    return combined
+
+
+def apply_mask(result: Any, mask: Any) -> Any:
+    """Replace the elements flagged by ``mask`` with ``nan``."""
+    if mask is None:
+        return result
+    if isinstance(result, _PANDAS_TYPES):
+        if isinstance(mask, _PANDAS_TYPES):
+            return result.mask(mask)
+        flags = np.broadcast_to(np.asarray(mask, dtype=bool), result.shape)
+        return result.mask(flags)
+    arr = np.asarray(result, dtype=np.float64)
+    flags = np.asarray(mask, dtype=bool)
+    return np.where(flags, np.nan, arr)
+
+
+def check_option(value: Any, name: str, allowed: Sequence[Any]) -> Any:
+    """Raise ``ValueError`` unless ``value`` is one of ``allowed``."""
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of {tuple(allowed)!r}; got {value!r}")
+    return value
+
+
+def as_1d(x: Any, name: str) -> tuple[np.ndarray, pd.Index | None]:
+    """Convert a sequence of per-period values to a 1-D float array.
+
+    Returns
+    -------
+    values : ndarray of shape (n,)
+    index : pandas.Index or None
+        The index of ``x`` when it is a Series, so that labels (for example
+        years) can be restored in tabular output.
+    """
+    index = x.index if isinstance(x, pd.Series) else None
+    try:
+        arr = np.asarray(x, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"{name} must be a 1-D sequence of numbers") from exc
+    if arr.ndim == 0:
+        arr = arr.reshape(1)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be one-dimensional; got shape {arr.shape}")
+    return arr, index
+
+
+def apply_elementwise(
+    func: Callable[..., float], *args: Any, otype: type = float
+) -> Any:
+    """Evaluate a scalar-only ``func`` over broadcast ``args``.
+
+    Used for routines that cannot be vectorised directly, such as root
+    finding. Pandas labels of the inputs are preserved through
+    :func:`wrap_like`.
+    """
+    arrays = np.broadcast_arrays(*(np.asarray(a, dtype=np.float64) for a in args))
+    shape = arrays[0].shape if arrays else ()
+    out = np.empty(shape, dtype=otype)
+    for idx in np.ndindex(shape):
+        out[idx] = func(*(float(a[idx]) for a in arrays))
+    return wrap_like(out, *args)
+
+
+def check_random_state(seed: Any) -> np.random.Generator:
+    """Turn ``seed`` into a :class:`numpy.random.Generator`.
+
+    Parameters
+    ----------
+    seed : None, int, numpy.random.Generator or numpy.random.RandomState
+        ``None`` gives a fresh unpredictable generator, an int a seeded one;
+        generators are returned as is. Mirrors scikit-learn's
+        ``random_state`` convention, but returns the modern ``Generator``.
+    """
+    if seed is None or isinstance(seed, numbers.Integral):
+        return np.random.default_rng(seed)
+    if isinstance(seed, np.random.Generator):
+        return seed
+    if isinstance(seed, np.random.RandomState):
+        return np.random.Generator(seed._bit_generator)
+    raise TypeError(
+        f"random_state must be None, an int or a numpy Generator; got {seed!r}"
+    )
