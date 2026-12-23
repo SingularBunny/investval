@@ -4,7 +4,7 @@ Some methods in the book *learn* parameters from data: a regression beta
 from stock and market returns (ch. 8), a sector regression of PE ratios on
 growth, payout and risk (ch. 18-20), a historical growth rate from an
 earnings series (ch. 11). investval exposes them as estimators that follow
-the scikit-learn conventions, so they behave the way users of scikit-learn
+the scikit-learn conventions [1]_ [2]_, so they behave the way users of scikit-learn
 expect and work with :func:`sklearn.base.clone`, pipelines and
 cross-validation without investval depending on scikit-learn:
 

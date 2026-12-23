@@ -122,38 +122,68 @@ Parameter vocabulary
 
 Use these names; add new ones to this table in the same style.
 
-=================================  ==========================================
-Concept                            Parameter name
-=================================  ==========================================
-risk-free rate                     ``riskfree_rate``
-equity risk premium                ``equity_risk_premium``
-country risk premium               ``country_risk_premium``
-default spread                     ``default_spread``
-beta of equity / of the business   ``beta`` or ``levered_beta`` / ``unlevered_beta``
-cost of equity                     ``cost_of_equity``
-pre-tax cost of debt               ``cost_of_debt`` (always pre-tax)
-cost of capital (WACC)             ``cost_of_capital``
-generic discount rate              ``discount_rate`` (``rate`` in :mod:`~investval.tvm`)
-growth rate                        ``growth``; ``high_growth``, ``stable_growth``
-tax rate                           ``tax_rate`` (marginal unless named ``effective_tax_rate``)
-debt / equity, debt / capital      ``debt_to_equity``, ``debt_to_capital`` (market values)
-payout and retention ratios        ``payout_ratio``, ``retention_ratio``
-return on equity / on capital      ``roe``, ``roc`` (after-tax return on invested capital)
-reinvestment rate                  ``reinvestment_rate``
-earnings, dividends per share      ``eps``, ``dps``
-operating income                   ``ebit``; ``ebitda``
-free cash flows                    ``fcff``, ``fcfe``
-capital expenditure, depreciation  ``capex``, ``depreciation``
-change in non-cash working capital ``change_in_working_capital``
-net operating loss carryforward    ``nol``
-values in year 0 / year 1          prefix ``base_`` / ``next_`` (``base_dividend``, ``next_cash_flow``)
-length of a period                 ``n_years`` (models), ``n_periods`` (:mod:`~investval.tvm`)
-option inputs                      ``underlying``, ``strike``, ``maturity``, ``volatility``, ``dividend_yield``
-counts                             ``n_shares``, ``n_options``
-shares outstanding                 ``shares_outstanding``
-probability                        ``probability`` or ``probability_of_<event>``
-random seed                        ``random_state`` (int, Generator or None)
-=================================  ==========================================
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Concept
+     - Parameter name
+   * - risk-free rate
+     - ``riskfree_rate``
+   * - equity risk premium
+     - ``equity_risk_premium``
+   * - country risk premium
+     - ``country_risk_premium``
+   * - default spread
+     - ``default_spread``
+   * - beta of equity / of the business
+     - ``beta`` or ``levered_beta`` / ``unlevered_beta``
+   * - cost of equity
+     - ``cost_of_equity``
+   * - pre-tax cost of debt
+     - ``cost_of_debt`` (always pre-tax)
+   * - cost of capital (WACC)
+     - ``cost_of_capital``
+   * - generic discount rate
+     - ``discount_rate`` (``rate`` in :mod:`~investval.tvm`)
+   * - growth rate
+     - ``growth``; ``high_growth``, ``stable_growth``
+   * - tax rate
+     - ``tax_rate`` (marginal unless named ``effective_tax_rate``)
+   * - debt / equity, debt / capital
+     - ``debt_to_equity``, ``debt_to_capital`` (market values)
+   * - payout and retention ratios
+     - ``payout_ratio``, ``retention_ratio``
+   * - return on equity / on capital
+     - ``roe``, ``roc`` (after-tax return on invested capital)
+   * - reinvestment rate
+     - ``reinvestment_rate``
+   * - earnings, dividends per share
+     - ``eps``, ``dps``
+   * - operating income
+     - ``ebit``; ``ebitda``
+   * - free cash flows
+     - ``fcff``, ``fcfe``
+   * - capital expenditure, depreciation
+     - ``capex``, ``depreciation``
+   * - change in non-cash working capital
+     - ``change_in_working_capital``
+   * - net operating loss carryforward
+     - ``nol``
+   * - values in year 0 / year 1
+     - prefix ``base_`` / ``next_`` (``base_dividend``, ``next_cash_flow``)
+   * - length of a period
+     - ``n_years`` (models), ``n_periods`` (:mod:`~investval.tvm`)
+   * - option inputs
+     - ``underlying``, ``strike``, ``maturity``, ``volatility``, ``dividend_yield``
+   * - counts
+     - ``n_shares``, ``n_options``
+   * - shares outstanding
+     - ``shares_outstanding``
+   * - probability
+     - ``probability`` or ``probability_of_<event>``
+   * - random seed
+     - ``random_state`` (int, Generator or None)
 
 Abbreviations allowed in names: ``eps``, ``dps``, ``ebit``, ``ebitda``,
 ``fcff``, ``fcfe``, ``roe``, ``roc``, ``roa``, ``capex``, ``nol``, ``wacc``,

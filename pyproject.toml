@@ -80,12 +80,13 @@ include = ["src/investval", "tests", "docs", "README.md", "LICENSE", "CHANGELOG.
 # ----------------------------------------------------------------------------
 [tool.pytest.ini_options]
 minversion = "8.0"
-testpaths = ["tests", "src/investval"]
+testpaths = ["tests", "src/investval", "docs"]
 addopts = [
     "-ra",
     "--strict-markers",
     "--strict-config",
     "--doctest-modules",
+    "--doctest-glob=*.rst",
     "--import-mode=importlib",
 ]
 doctest_optionflags = ["NORMALIZE_WHITESPACE", "ELLIPSIS", "NUMBER"]
