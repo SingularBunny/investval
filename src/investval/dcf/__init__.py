@@ -9,9 +9,38 @@ on top of it:
   the adjustment for the risk of distress;
 * dividend discount models (ch. 13): Gordon growth, two-stage, H-model,
   three-stage and n-stage models, implied growth and the value of growth;
-* free cash flow to equity models (ch. 14).
+* free cash flow to equity models (ch. 14);
+* free cash flow to the firm models and the adjusted present value approach
+  (ch. 15), the effect of leverage on value and the optimal capital
+  structure (ch. 15);
+* from the value of the firm to the value of equity per share: cash, cross
+  holdings, other non-operating assets, management options and voting
+  rights (ch. 16);
+* choosing the approach, the discounted cash flow model and the multiple
+  for a valuation (ch. 34).
 """
 
+from ._apv import (
+    APVResult,
+    apv,
+    debt_tax_benefits,
+    expected_bankruptcy_cost,
+    rating_default_probability,
+    unlevered_firm_value,
+)
+from ._capital_structure import (
+    APVCapitalStructureResult,
+    CapitalStructureResult,
+    RecapitalizationResult,
+    SyntheticDebtResult,
+    apv_capital_structure,
+    debt_beta_from_spread,
+    interest_tax_rate,
+    load_rating_table_2009,
+    optimal_capital_structure,
+    recapitalization,
+    synthetic_cost_of_debt,
+)
 from ._ddm import (
     DDMResult,
     HModelResult,
@@ -28,6 +57,26 @@ from ._ddm import (
     stable_payout_ratio,
 )
 from ._engine import DCFResult, discount_cash_flows
+from ._equity import (
+    EquityBridgeResult,
+    ValuePerShareResult,
+    VotingSharesResult,
+    cash_value_low_return,
+    cash_value_mistrusted,
+    cash_value_trapped,
+    closed_end_fund_premium,
+    cross_holding_value,
+    cross_holding_value_from_book,
+    employee_options_value,
+    equity_bridge,
+    expected_liability,
+    minority_interest_value,
+    pension_surplus_value,
+    value_per_share_fully_diluted,
+    value_per_share_option_value,
+    value_per_share_treasury_stock,
+    voting_share_values,
+)
 from ._fcfe import (
     FCFEResult,
     cash_to_fcfe_ratio,
@@ -37,6 +86,29 @@ from ._fcfe import (
     fcfe_three_stage,
     fcfe_two_stage,
     noncash_roe,
+)
+from ._fcff import (
+    FCFFFixedPointResult,
+    FCFFResult,
+    fcff_from_fcfe,
+    fcff_n_stage,
+    fcff_stable,
+    fcff_stable_fixed_point,
+    fcff_three_stage,
+    fcff_two_stage,
+    net_debt_cost_of_debt,
+)
+from ._selection import (
+    ApproachChoiceResult,
+    DCFModelChoiceResult,
+    ManagementCaseResult,
+    MultipleChoiceResult,
+    ValuationSignalResult,
+    choose_approach,
+    choose_dcf_model,
+    choose_management_case,
+    choose_multiple,
+    valuation_signal,
 )
 from ._terminal import (
     cash_burn_ratio,
@@ -51,13 +123,40 @@ from ._terminal import (
 )
 
 __all__ = [
+    "APVCapitalStructureResult",
+    "APVResult",
+    "ApproachChoiceResult",
+    "CapitalStructureResult",
+    "DCFModelChoiceResult",
     "DCFResult",
     "DDMResult",
+    "EquityBridgeResult",
     "FCFEResult",
+    "FCFFFixedPointResult",
+    "FCFFResult",
     "HModelResult",
+    "ManagementCaseResult",
+    "MultipleChoiceResult",
+    "RecapitalizationResult",
+    "SyntheticDebtResult",
+    "ValuationSignalResult",
     "ValueOfGrowthResult",
+    "ValuePerShareResult",
+    "VotingSharesResult",
+    "apv",
+    "apv_capital_structure",
     "cash_burn_ratio",
     "cash_to_fcfe_ratio",
+    "cash_value_low_return",
+    "cash_value_mistrusted",
+    "cash_value_trapped",
+    "choose_approach",
+    "choose_dcf_model",
+    "choose_management_case",
+    "choose_multiple",
+    "closed_end_fund_premium",
+    "cross_holding_value",
+    "cross_holding_value_from_book",
     "ddm_gordon",
     "ddm_h_model",
     "ddm_implied_growth",
@@ -66,21 +165,48 @@ __all__ = [
     "ddm_three_stage",
     "ddm_two_stage",
     "ddm_value_of_growth",
+    "debt_beta_from_spread",
+    "debt_tax_benefits",
     "discount_cash_flows",
     "distress_adjusted_value",
+    "employee_options_value",
+    "equity_bridge",
+    "expected_bankruptcy_cost",
+    "expected_liability",
     "fcfe",
     "fcfe_n_stage",
     "fcfe_stable",
     "fcfe_three_stage",
     "fcfe_two_stage",
+    "fcff_from_fcfe",
+    "fcff_n_stage",
+    "fcff_stable",
+    "fcff_stable_fixed_point",
+    "fcff_three_stage",
+    "fcff_two_stage",
+    "interest_tax_rate",
     "liquidation_value_book",
     "liquidation_value_cash_flows",
+    "load_rating_table_2009",
+    "minority_interest_value",
     "modified_payout_ratio",
+    "net_debt_cost_of_debt",
     "noncash_roe",
+    "optimal_capital_structure",
+    "pension_surplus_value",
+    "rating_default_probability",
+    "recapitalization",
     "stable_growth_checks",
     "stable_payout_ratio",
     "stable_reinvestment_rate",
+    "synthetic_cost_of_debt",
     "terminal_value_from_earnings",
     "terminal_value_multiple",
     "terminal_value_stable_growth",
+    "unlevered_firm_value",
+    "valuation_signal",
+    "value_per_share_fully_diluted",
+    "value_per_share_option_value",
+    "value_per_share_treasury_stock",
+    "voting_share_values",
 ]
