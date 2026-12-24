@@ -39,6 +39,7 @@ It is built in the image of NumPy, pandas and scikit-learn:
    :hidden:
 
    getting_started
+   tutorial
    user_guide/index
    api/index
    book_map
@@ -51,6 +52,9 @@ Where to go next
 
 :doc:`getting_started`
     Install the package and value your first company in five minutes.
+:doc:`tutorial`
+    A complete valuation of one company, from the discount rate to the value
+    per share and its sensitivity to the inputs.
 :doc:`user_guide/index`
     The methods of the book, chapter by chapter, with worked examples.
 :doc:`api/index`
