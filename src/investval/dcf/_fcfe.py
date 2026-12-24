@@ -36,7 +36,14 @@ from typing import Any
 import numpy as np
 
 from .._typing import FloatLike
-from .._validation import apply_mask, as_1d, domain_check, finalize, prepare
+from .._validation import (
+    align_periods,
+    apply_mask,
+    as_1d,
+    domain_check,
+    finalize,
+    prepare,
+)
 from ..growth import _per_period, _ratio, transition_path
 from ._ddm import (
     _count,
@@ -545,6 +552,10 @@ def fcfe_n_stage(
     142.25
     """
     ni0 = _scalar(base_net_income, "base_net_income")
+    equity_reinvestment_rate = align_periods(
+        growth, equity_reinvestment_rate, ("growth", "equity_reinvestment_rate")
+    )
+    cost_of_equity = align_periods(growth, cost_of_equity, ("growth", "cost_of_equity"))
     g, index = as_1d(growth, "growth")
     n = g.size
     rr = _per_period(equity_reinvestment_rate, n, "equity_reinvestment_rate")

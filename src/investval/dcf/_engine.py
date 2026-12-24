@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .._results import Result
-from .._validation import as_1d, domain_check
+from .._validation import align_periods, as_1d, domain_check
 from ..tvm import cumulative_discount_factors
 
 __all__ = ["DCFResult", "discount_cash_flows"]
@@ -70,7 +70,9 @@ def discount_cash_flows(
     discount_rates : float or array_like of shape (n,)
         Discount rate of each period. A scalar applies to every period; an
         array is compounded period by period (see
-        :func:`investval.tvm.cumulative_discount_factors`).
+        :func:`investval.tvm.cumulative_discount_factors`). A Series is
+        matched to the cash flows by label when ``cash_flows`` is a Series
+        too; both must then cover the same periods.
     terminal_value : float, default 0.0
         Value at the end of period n of the cash flows after period n. It is
         discounted with the end-of-period factor of period n. ``nan`` (a
@@ -109,6 +111,9 @@ def discount_cash_flows(
     1           100.0            0.1           0.9091        90.9091
     2           110.0            0.1           0.8264        90.9091
     """
+    discount_rates = align_periods(
+        cash_flows, discount_rates, ("cash_flows", "discount_rates")
+    )
     flows, index = as_1d(cash_flows, "cash_flows")
     n = flows.size
     rates = np.broadcast_to(np.asarray(discount_rates, dtype=np.float64), (n,)).copy()

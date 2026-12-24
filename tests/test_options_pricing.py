@@ -672,3 +672,16 @@ class TestReviewRegressions:
         assert res.candidates["adjusted_underlying"].iloc[-1] == pytest.approx(
             40.0 - 0.8 / 1.04**0.5
         )
+
+
+def test_put_reports_one_invalid_input_once():
+    import warnings
+
+    with (
+        iv.config_context(invalid="warn"),
+        warnings.catch_warnings(record=True) as seen,
+    ):
+        warnings.simplefilter("always")
+        out = black_scholes_put(1.0, 1.0, 2.0, -0.3, 0.035)
+    assert math.isnan(out)
+    assert len(seen) == 1

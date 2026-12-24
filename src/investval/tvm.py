@@ -36,6 +36,7 @@ from ._validation import (
     finalize,
     prepare,
 )
+from .exceptions import ConvergenceError
 
 __all__ = [
     "annuity_future_value",
@@ -91,7 +92,7 @@ def future_value(amount: FloatLike, rate: FloatLike, n_periods: FloatLike) -> An
     """
     a, r, n = prepare(amount, rate, n_periods)
     mask = _rate_mask(r)
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         result = a * (1.0 + r) ** n
     return finalize(apply_mask(result, mask))
 
@@ -138,7 +139,7 @@ def present_value(amount: FloatLike, rate: FloatLike, n_periods: FloatLike) -> A
     """
     a, r, n = prepare(amount, rate, n_periods)
     mask = _rate_mask(r)
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         result = a / (1.0 + r) ** n
     return finalize(apply_mask(result, mask))
 
@@ -216,12 +217,18 @@ def cumulative_discount_factors(rates: Any, *, mid_year: bool = False) -> Any:
     is_series = isinstance(rates, pd.Series)
     r = np.asarray(rates, dtype=np.float64)
     mask = _rate_mask(r, "rates")
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         one_period = 1.0 / (1.0 + r)
         factors = np.cumprod(one_period, axis=-1)
         if mid_year:
             previous = factors / one_period
             factors = previous * np.sqrt(one_period)
+    if mask is not None:
+        # A factor compounds every earlier period, so an invalid rate also
+        # invalidates the factors of all later periods.
+        flags = np.asarray(mask, dtype=bool)
+        if flags.ndim:
+            mask = np.logical_or.accumulate(flags, axis=-1)
     factors = apply_mask(factors, mask)
     if is_series:
         return pd.Series(factors, index=rates.index, name="discount_factor")
@@ -272,7 +279,7 @@ def annuity_present_value(
     """
     p, r, n = prepare(payment, rate, n_periods)
     mask = _rate_mask(r)
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         factor = np.where(
             np.asarray(r) == 0.0,
             np.asarray(n, dtype=np.float64),
@@ -319,7 +326,7 @@ def annuity_future_value(
     """
     p, r, n = prepare(payment, rate, n_periods)
     mask = _rate_mask(r)
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         factor = np.where(
             np.asarray(r) == 0.0,
             np.asarray(n, dtype=np.float64),
@@ -363,7 +370,7 @@ def annuity_payment(
     250.46
     """
     a, r, n = prepare(amount, rate, n_periods)
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         factor = annuity_present_value(1.0, r, n, due=due)
         result = a / factor
     return finalize(result)
@@ -413,7 +420,7 @@ def growing_annuity_present_value(
     p, r, g, n = prepare(next_payment, rate, growth, n_periods)
     mask = combine_masks(_rate_mask(r), _rate_mask(g, "growth"))
     rr, gg, nn = (np.asarray(x, dtype=np.float64) for x in (r, g, n))
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         factor = np.where(
             rr == gg,
             nn / (1.0 + rr),
@@ -452,7 +459,7 @@ def perpetuity_present_value(payment: FloatLike, rate: FloatLike) -> Any:
     """
     p, r = prepare(payment, rate)
     mask = domain_check(r <= 0.0, "rate must be positive for a perpetuity")
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         result = p / r
     return finalize(apply_mask(result, mask))
 
@@ -508,7 +515,7 @@ def growing_perpetuity_present_value(
     mask = domain_check(
         r <= g, "rate must be greater than growth for a growing perpetuity"
     )
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         result = p / (r - g)
     return finalize(apply_mask(result, mask))
 
@@ -547,7 +554,7 @@ def npv(rate: FloatLike, cash_flows: Any) -> Any:
     r = np.asarray(rate, dtype=np.float64)
     mask = _rate_mask(r)
     t = np.arange(values.shape[-1])
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         factors = (1.0 + r[..., np.newaxis]) ** -t
         result = np.sum(values * factors, axis=-1)
     result = apply_mask(result, mask)
@@ -694,7 +701,7 @@ def nominal_to_real(nominal_rate: FloatLike, inflation: FloatLike) -> Any:
     """
     r, i = prepare(nominal_rate, inflation)
     mask = _rate_mask(i, "inflation")
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         result = (1.0 + r) / (1.0 + i) - 1.0
     return finalize(apply_mask(result, mask))
 
@@ -779,7 +786,8 @@ def bond_yield(
     -------
     float, ndarray or pandas object
         Annual yield (periodic yield times ``frequency``) that equates the
-        bond's present value to its price.
+        bond's present value to its price; ``nan`` for a non-positive price,
+        face value or maturity, and for a price no yield can produce.
 
     See Also
     --------
@@ -799,7 +807,20 @@ def bond_yield(
         def gap(y: float) -> float:
             return float(bond_price(f, c, y, n, frequency=frequency)) - p
 
-        return float(optimize.brentq(gap, -0.99 * frequency, 10.0, xtol=1e-12))
+        # The price falls monotonically from (almost) infinity at a yield of
+        # -99 % per period to zero as the yield grows, so widen the upper
+        # end of the bracket until it holds the root.
+        lower, upper = -0.99 * frequency, 10.0
+        if not gap(lower) > 0.0:
+            return float("nan")  # a price no yield above -99 % can reach
+        while gap(upper) > 0.0:
+            if upper > 1e12:
+                return float("nan")
+            upper *= 10.0
+        try:
+            return float(optimize.brentq(gap, lower, upper, xtol=1e-12))
+        except (RuntimeError, ValueError) as exc:  # pragma: no cover - defensive
+            raise ConvergenceError(f"bond_yield did not converge: {exc}") from exc
 
     return apply_elementwise(_solve, price, face_value, coupon_rate, n_periods)
 

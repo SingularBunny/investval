@@ -45,6 +45,7 @@ import pandas as pd
 from .._results import Result
 from .._typing import FloatLike
 from .._validation import (
+    align_periods,
     apply_mask,
     as_1d,
     combine_masks,
@@ -858,6 +859,8 @@ def ddm_n_stage(
     22.17
     """
     eps0 = _scalar(base_eps, "base_eps")
+    payout_ratio = align_periods(growth, payout_ratio, ("growth", "payout_ratio"))
+    cost_of_equity = align_periods(growth, cost_of_equity, ("growth", "cost_of_equity"))
     g, index = as_1d(growth, "growth")
     n = g.size
     payout = _per_period(payout_ratio, n, "payout_ratio")

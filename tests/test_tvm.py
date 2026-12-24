@@ -235,3 +235,24 @@ class TestBonds:
         out = tvm.bond_yield(prices, 1000.0, [0.05, 0.06], 10)
         assert list(out.index) == ["x", "y"]
         assert out["y"] == pytest.approx(0.06)
+
+
+class TestCoreReviewRegressions:
+    def test_invalid_rate_invalidates_later_factors(self):
+        # Each factor compounds every earlier period.
+        with iv.config_context(invalid="nan"):
+            out = tvm.cumulative_discount_factors([0.10, -1.5, 0.10])
+        assert out[0] == pytest.approx(1 / 1.1)
+        assert np.isnan(out[1]) and np.isnan(out[2])
+
+    def test_bond_yield_of_a_deeply_distressed_bond(self):
+        # A price of 0.5 % of par needs a yield above the old 1000 % bracket.
+        y = tvm.bond_yield(5.0, 1000.0, 0.07625, 7)
+        assert y > 10.0
+        assert tvm.bond_price(1000.0, 0.07625, y, 7) == pytest.approx(5.0)
+
+    def test_bond_yield_unreachable_price_is_nan(self):
+        assert np.isnan(tvm.bond_yield(1e308, 100.0, 0.05, 2))
+
+    def test_huge_rate_discounts_to_zero_without_warning(self):
+        assert tvm.present_value(1000.0, 1e300, 8) == 0.0

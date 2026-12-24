@@ -31,6 +31,7 @@ from .exceptions import InvalidInputWarning
 
 __all__ = [
     "align_pandas",
+    "align_periods",
     "apply_elementwise",
     "apply_mask",
     "as_1d",
@@ -134,6 +135,54 @@ def align_pandas(*args: Any) -> tuple[Any, ...]:
         for k in positions:
             out[k] = out[k].reindex_like(first)
     return tuple(out)
+
+
+def align_periods(reference: Any, other: Any, names: tuple[str, str]) -> Any:
+    """Reorder a per-period Series to the periods of another Series.
+
+    Per-period inputs of a projection (cash flows and discount rates by
+    year, say) describe the same periods; pairing them by position would
+    silently mix the years up when one Series is sorted differently. Unlike
+    :func:`align_pandas` this does not take the union of the labels: a
+    period present in one input and missing in the other is a structural
+    error.
+
+    Parameters
+    ----------
+    reference : object
+        The input whose periods define the projection.
+    other : object
+        The input to reorder. Anything that is not a Series is returned
+        unchanged, as is ``other`` when ``reference`` is not a Series.
+    names : tuple of str
+        Parameter names of ``reference`` and ``other``, for the error
+        message.
+
+    Returns
+    -------
+    object
+        ``other``, reordered to the index of ``reference`` when both are
+        Series.
+
+    Raises
+    ------
+    ValueError
+        If both are Series and their labels differ.
+    """
+    if not (isinstance(reference, pd.Series) and isinstance(other, pd.Series)):
+        return other
+    if other.index.equals(reference.index):
+        return other
+    if (
+        len(other.index) != len(reference.index)
+        or other.index.has_duplicates
+        or not other.index.isin(reference.index).all()
+    ):
+        raise ValueError(
+            f"{names[0]} and {names[1]} must cover the same periods; got labels "
+            f"{list(reference.index[:6])} and {list(other.index[:6])}"
+        )
+    return other.reindex(reference.index)
 
 
 def prepare(*args: Any, names: Sequence[str] | None = None) -> tuple[Any, ...]:
@@ -276,11 +325,12 @@ def apply_mask(result: Any, mask: Any) -> Any:
             flags = np.broadcast_to(np.asarray(mask, dtype=bool), result.shape)
         return result.mask(flags)
     arr = np.asarray(result, dtype=np.float64)
+    array_flags: np.ndarray
     if isinstance(mask, _PANDAS_TYPES):
-        flags = mask.to_numpy(dtype=bool, na_value=False)
+        array_flags = mask.to_numpy(dtype=bool, na_value=False)
     else:
-        flags = np.asarray(mask, dtype=bool)
-    return np.where(flags, np.nan, arr)
+        array_flags = np.asarray(mask, dtype=bool)
+    return np.where(array_flags, np.nan, arr)
 
 
 def check_option(value: Any, name: str, allowed: Sequence[Any]) -> Any:

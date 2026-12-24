@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 from scipy import optimize, special
 
+from .._config import config_context
 from .._results import Result
 from .._typing import FloatLike
 from .._validation import align_pandas as _align_pandas
@@ -205,7 +206,10 @@ def black_scholes_put(
     s, k, t, sigma, r, y, mask = _inputs(
         underlying, strike, maturity, volatility, riskfree_rate, dividend_yield
     )
-    call = black_scholes_call(s, k, t, sigma, r, y)
+    # The inputs are checked above; checking them again in the call would
+    # report one invalid input twice under the "warn" policy.
+    with config_context(invalid="nan"):
+        call = black_scholes_call(s, k, t, sigma, r, y)
     with np.errstate(over="ignore", invalid="ignore"):
         put = call - s * np.exp(-y * t) + k * np.exp(-r * t)
         put = np.maximum(put, 0.0)  # parity can leave -1e-15 for worthless puts

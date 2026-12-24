@@ -497,3 +497,22 @@ class TestValueOfGrowth:
             )
         with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
             ddm_value_of_growth(60.0, 3.82, 0.02, 0.03, 0.75)
+
+
+def test_n_stage_inputs_matched_by_year_label():
+    growth = pd.Series([0.20, 0.10], index=[2026, 2027])
+    payout = pd.Series([0.6, 0.2], index=[2027, 2026])  # same years, other order
+    by_label = ddm_n_stage(2.0, growth, payout, 0.10, 0.03, stable_payout_ratio=0.6)
+    by_position = ddm_n_stage(
+        2.0, [0.20, 0.10], [0.2, 0.6], 0.10, 0.03, stable_payout_ratio=0.6
+    )
+    assert by_label.value == pytest.approx(by_position.value)
+    with pytest.raises(ValueError, match="same periods"):
+        ddm_n_stage(
+            2.0,
+            growth,
+            pd.Series([0.2, 0.6], index=[2026, 2030]),
+            0.10,
+            0.03,
+            stable_payout_ratio=0.6,
+        )

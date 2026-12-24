@@ -105,3 +105,25 @@ def test_sklearn_clone_compatibility():
     sklearn_base = pytest.importorskip("sklearn.base")
     est = Toy(slope=5.0)
     assert sklearn_base.clone(est).slope == 5.0
+
+
+def test_score_matches_a_reordered_y_by_label():
+    pd = pytest.importorskip("pandas")
+
+    class Linear(RegressorMixin, BaseEstimator):
+        def fit(self, X, y=None):
+            self.coef_ = 2.0
+            return self
+
+        def predict(self, X):
+            check_is_fitted(self)
+            return pd.Series(2.0 * X["x"].to_numpy(), index=X.index)
+
+    X = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0]}, index=list("abcd"))
+    y = pd.Series([2.1, 3.9, 6.2, 7.8], index=list("abcd"))
+    est = Linear().fit(X, y)
+    assert est.score(X, y.sample(frac=1.0, random_state=1)) == pytest.approx(
+        est.score(X, y)
+    )
+    with pytest.raises(ValueError, match="same periods"):
+        est.score(X, y.set_axis(list("abcz")))

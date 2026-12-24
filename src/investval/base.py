@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 
+from ._validation import align_periods
 from .exceptions import NotFittedError
 
 __all__ = ["BaseEstimator", "RegressorMixin", "check_is_fitted", "clone"]
@@ -256,18 +257,30 @@ class RegressorMixin:
         ----------
         X : array_like or pandas.DataFrame of shape (n_samples, n_features)
             Test samples.
-        y : array_like of shape (n_samples,)
-            True values.
-        sample_weight : array_like of shape (n_samples,), optional
-            Sample weights.
+        y : array_like or pandas.Series of shape (n_samples,)
+            True values. When both ``y`` and the predictions are Series
+            (the estimator was given a DataFrame), they are matched by
+            label, so a reordered ``y`` scores the same.
+        sample_weight : array_like or pandas.Series of shape (n_samples,), optional
+            Sample weights; a Series is matched by label like ``y``.
 
         Returns
         -------
         float
             :math:`R^2 = 1 - SS_{res} / SS_{tot}`; 1.0 is a perfect fit.
+
+        Raises
+        ------
+        ValueError
+            If ``y`` and the predictions are Series with different labels.
         """
+        predictions = self.predict(X)  # type: ignore[attr-defined]
+        y = align_periods(predictions, y, ("the predictions", "y"))
+        sample_weight = align_periods(
+            predictions, sample_weight, ("the predictions", "sample_weight")
+        )
         y_true = np.asarray(y, dtype=np.float64).ravel()
-        y_pred = np.asarray(self.predict(X), dtype=np.float64).ravel()  # type: ignore[attr-defined]
+        y_pred = np.asarray(predictions, dtype=np.float64).ravel()
         w = (
             np.ones_like(y_true)
             if sample_weight is None

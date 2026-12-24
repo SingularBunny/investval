@@ -725,3 +725,21 @@ class TestNStage:
     def test_length_mismatch(self):
         with pytest.raises(ValueError, match="equity_reinvestment_rate"):
             fcfe_n_stage(1.0, [0.1, 0.1], [0.5], 0.1, 0.03, stable_roe=0.1)
+
+
+def test_n_stage_inputs_matched_by_year_label():
+    growth = pd.Series([0.5, 0.3, 0.1], index=[2026, 2027, 2028])
+    rr = pd.Series([0.4, 1.5, 1.0], index=[2028, 2026, 2027])
+    ke = pd.Series([0.12, 0.12, 0.11], index=[2028, 2027, 2026])
+    by_label = fcfe_n_stage(
+        10.0, growth, rr, ke, 0.03, stable_equity_reinvestment_rate=0.2
+    )
+    by_position = fcfe_n_stage(
+        10.0,
+        [0.5, 0.3, 0.1],
+        [1.5, 1.0, 0.4],
+        [0.11, 0.12, 0.12],
+        0.03,
+        stable_equity_reinvestment_rate=0.2,
+    )
+    assert by_label.value == pytest.approx(by_position.value)
