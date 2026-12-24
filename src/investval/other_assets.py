@@ -63,8 +63,6 @@ __all__ = [
     "split_cash_flow_value",
 ]
 
-_QUIET = {"divide": "ignore", "invalid": "ignore", "over": "ignore"}
-
 
 def key_person_value(
     value_with_key_person: FloatLike,
@@ -146,7 +144,7 @@ def key_person_value(
     mask = domain_check(
         w <= 0.0, "value_with_key_person must be positive for a relative loss"
     )
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = 1.0 - wo / w
     return finalize(apply_mask(result, mask))
 
@@ -206,7 +204,9 @@ def split_cash_flow_value(
     ValueError
         If the shapes do not match, or (under the default ``invalid``
         option) a fraction is negative, the fractions do not add up to one
-        or a rate is not above -1.
+        or a rate is not above -1. Under the ``"nan"`` and ``"warn"``
+        options invalid fractions blank every output (the values and both
+        tables); an invalid rate blanks its component's present values.
 
     See Also
     --------
@@ -269,14 +269,16 @@ def split_cash_flow_value(
     if rate_mask is not None:
         rates = np.where(np.asarray(rate_mask, dtype=bool), np.nan, rates)
     years = np.arange(1, n + 1)
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         parts = flows[:, None] * shares[None, :]
         pv = parts / (1.0 + rates[None, :]) ** years[:, None]
+    if mask is not None:
+        # Invalid fractions make every split invalid: blank the tables too,
+        # not only the values computed from them.
+        parts = np.full_like(parts, np.nan)
+        pv = np.full_like(pv, np.nan)
     component_values = pv.sum(axis=0)
     value = float(component_values.sum())
-    if mask is not None:
-        component_values = np.full(k, np.nan)
-        value = float("nan")
     rows = index if index is not None else pd.RangeIndex(1, n + 1, name="year")
     columns = labels if labels is not None else pd.RangeIndex(k, name="component")
     return SplitCashFlowResult(

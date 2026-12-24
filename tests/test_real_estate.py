@@ -285,10 +285,11 @@ class TestPropertyDCF:
 
     @pytest.mark.book
     def test_equity_stake_value(self):
-        # Illustration 26.2, p. 1036 (Russian ed.): terminal value of equity
-        # $116.81 - $60.89 million = $55.92 million, discounted at the cost
-        # of equity of 10.20 % (the text calls it the cost of borrowing, a
-        # translation slip): equity $39.83 million, building $100.72 million.
+        # Illustration 26.2, pp. 1035-1036 (Russian ed.): terminal value of
+        # equity $116.81 - $60.89 million = $55.92 million, discounted at the
+        # cost of equity of 10.20 % (the text on p. 1035 calls it the cost of
+        # borrowing, a translation slip): equity $39.83 million, building
+        # $100.72 million.
         value = building()
         debt = 0.60 * value.value
         interest = 0.065 * debt
@@ -688,3 +689,118 @@ class TestReferenceTables:
 def test_public_names_are_documented():
     for name in rem.__all__:
         assert getattr(rem, name).__doc__
+
+
+# ---------------------------------------------------------------------------
+# Regression tests of the finishing round: labels, missing and invalid inputs
+# ---------------------------------------------------------------------------
+class TestPropertyDCFInputs:
+    def test_discount_rates_matched_by_year(self):
+        flows = pd.Series([100.0, 100.0], index=pd.Index([2027, 2028]))
+        rates = pd.Series([0.50, 0.0], index=pd.Index([2028, 2027]))
+        res = property_dcf(flows, rates)
+        assert_allclose(res.projection["discount_rate"], [0.0, 0.50])
+        assert res.value == pytest.approx(100.0 + 100.0 / 1.5)
+
+    def test_nan_rate_or_growth_is_missing_not_invalid(self):
+        assert np.isnan(property_dcf([1.0], np.nan, stable_growth=0.03).value)
+        assert np.isnan(property_dcf([1.0], 0.10, stable_growth=np.nan).value)
+        res = property_dcf(
+            [1.0], 0.10, exit_capitalization_rate=np.nan, terminal_income=1.0
+        )
+        assert np.isnan(res.value)
+
+    def test_mid_year_terminal_value_from_end_of_year(self):
+        # Mid-year flows; the terminal value (an end-of-year perpetuity) is
+        # discounted from the end of year n, as in discount_cash_flows.
+        res = property_dcf([100.0], 0.10, stable_growth=0.0, mid_year=True)
+        assert res.pv_cash_flows == pytest.approx(100.0 / 1.1**0.5)
+        assert res.terminal_value == pytest.approx(1000.0)
+        assert res.pv_terminal_value == pytest.approx(1000.0 / 1.1)
+
+
+SMALL_COMPS = pd.DataFrame(
+    {
+        "price": [100.0, 200.0, 300.0],
+        "area": [10.0, 20.0, 30.0],
+        "net_operating_income": [-5.0, 0.0, 15.0],
+        "gross_income": [25.0, -1.0, np.nan],
+    }
+)
+
+
+class TestComparableIncomeMultiples:
+    def test_nonpositive_income_comparables_are_left_out(self):
+        # A price-to-income multiple of a loss-making comparable is not
+        # meaningful; the book drops such firms from multiple averages
+        # (ch. 17, "Bias in estimating multiples", p. 638 Russian ed.).
+        res = comparable_property_value(
+            SMALL_COMPS, 5.0, net_operating_income=2.0, gross_income=3.0
+        )
+        assert res.price_to_income == pytest.approx(300.0 / 15.0)
+        assert res.comparables["price_to_income"].isna().tolist() == [
+            True,
+            True,
+            False,
+        ]
+        assert res.price_to_gross_income == pytest.approx(100.0 / 25.0)
+        assert res.value_from_income == pytest.approx(2.0 * 20.0)
+        assert res.value_from_gross_income == pytest.approx(3.0 * 4.0)
+
+    def test_invalid_property_area_masks_only_area_values(self):
+        with iv.config_context(invalid="nan"):
+            res = comparable_property_value(
+                SMALL_COMPS, np.array([-1.0, 5.0]), net_operating_income=2.0
+            )
+        assert np.isnan(res.value_from_area[0])
+        assert res.value_from_area[1] == pytest.approx(50.0)
+        assert isinstance(res.value_from_income, float)
+        assert res.value_from_income == pytest.approx(40.0)
+
+    def test_invalid_comparable_area_masks_area_values(self):
+        bad = SMALL_COMPS.assign(area=[0.0, 20.0, 30.0], occupancy=0.9)
+        with iv.config_context(invalid="nan"):
+            res = comparable_property_value(
+                bad, 5.0, occupancy=0.9, net_operating_income=2.0
+            )
+        assert np.isnan(res.comparables["price_per_area"].iloc[0])
+        assert res.comparables["price_per_area"].iloc[1] == pytest.approx(10.0)
+        assert np.isnan(res.price_per_area)
+        assert np.isnan(res.value_from_area)
+        assert np.isnan(res.value_occupancy_adjusted)
+        assert res.value_from_income == pytest.approx(40.0)
+
+
+def test_hedonic_refit_on_arrays_forgets_feature_names():
+    X = pd.DataFrame({"occupancy": [0.90, 0.92, 0.95, 0.97, 0.99]})
+    y = 100 + 50 * X["occupancy"] + np.array([0.1, -0.1, 0.2, -0.2, 0.0])
+    est = HedonicPriceRegression().fit(X, y)
+    assert list(est.feature_names_in_) == ["occupancy"]
+    est.fit(np.column_stack([X["occupancy"], [10.0, 20.0, 15.0, 30.0, 25.0]]), y)
+    assert est.n_features_in_ == 2
+    assert not hasattr(est, "feature_names_in_")
+
+
+def test_land_npv_one_warning_per_invalid_input():
+    with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning) as caught:
+        assert np.isnan(land_holding_npv(100.0, -1.5, 0.10, 0.02, 5))
+    assert [str(w.message) for w in caught] == [
+        "appreciation must be greater than -1 (-100 %)"
+    ]
+    with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning) as caught:
+        assert np.isnan(land_holding_npv(100.0, 0.05, -1.5, 0.02, 5))
+    assert len(caught) == 1
+
+
+def test_one_invalid_value_blanks_only_its_column():
+    noi = pd.DataFrame({"A": [100.0, 120.0], "B": [50.0, 60.0]}, index=["s1", "s2"])
+    value = pd.Series({"A": 75.0, "B": 0.0})
+    with iv.config_context(invalid="nan"):
+        out = capitalization_rate(noi, value)
+    assert out["A"].notna().all()
+    assert out["B"].isna().all()
+
+
+def test_correlation_table_is_not_positive_semidefinite():
+    # As printed, table 26.2 has a negative eigenvalue (see the docstring).
+    assert np.linalg.eigvalsh(asset_class_correlations().to_numpy()).min() < 0.0

@@ -51,6 +51,7 @@ from . import tvm
 from ._results import Result
 from ._typing import FloatLike
 from ._validation import (
+    align_pandas,
     apply_mask,
     as_1d,
     check_option,
@@ -86,7 +87,6 @@ __all__ = [
     "real_estate_tax_rate",
 ]
 
-_QUIET = {"divide": "ignore", "invalid": "ignore", "over": "ignore"}
 
 _ENTITIES = ("reit", "mlp", "business_trust", "corporation")
 _PASS_THROUGH = ("reit", "mlp")
@@ -94,6 +94,13 @@ _PASS_THROUGH = ("reit", "mlp")
 
 def _tax_mask(t: Any) -> Any:
     return domain_check((t < 0.0) | (t > 1.0), "tax_rate must lie in [0, 1]")
+
+
+def _nan_where(x: Any, flags: Any) -> Any:
+    """``x`` with ``nan`` where ``flags`` (computed from ``x``) is True."""
+    if isinstance(x, (pd.Series, pd.DataFrame)):
+        return x.mask(flags)
+    return np.where(flags, np.nan, x)
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +246,7 @@ def property_cost_of_capital(
             (rho <= 0.0) | (rho > 1.0), "correlation_with_market must lie in (0, 1]"
         ),
     )
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         levered = lever_beta(bu, dc / (1.0 - dc), t)
         total = levered / rho
         ke = capm_cost_of_equity(rf, total, erp)
@@ -305,7 +312,7 @@ def property_interest_coverage(
     """
     e, d, i = prepare(ebit, depreciation, interest_expense)
     mask = domain_check(i <= 0.0, "interest_expense must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = (e + d) / i
     return finalize(apply_mask(result, mask))
 
@@ -591,9 +598,10 @@ def property_dcf(
         (:func:`property_fcff`) to value the property, to equity
         (:func:`property_fcfe`) to value the stake. A Series keeps its
         index.
-    discount_rate : float or array_like of shape (n,)
+    discount_rate : float, array_like or pandas.Series of shape (n,)
         Cost of capital (property) or cost of equity (stake); per-year rates
-        are compounded.
+        are compounded. A Series is matched to a Series ``cash_flows`` by
+        label (year).
     stable_growth : float, optional
         Growth rate after year *n*, forever: the terminal value is
         ``terminal_cash_flow`` over the last discount rate minus this rate.
@@ -611,7 +619,14 @@ def property_dcf(
     terminal_income : float, optional
         Operating income capitalized at ``exit_capitalization_rate``.
     mid_year : bool, default False
-        Discount the cash flows from the middle of each year.
+        Discount the forecast cash flows from the middle of each year. The
+        terminal value is not affected: a stable-growth perpetuity or an
+        exit cap rate values the cash flows after year *n* as end-of-year
+        flows, and the terminal value is discounted from the end of year
+        *n* (the convention of :func:`investval.dcf.discount_cash_flows`).
+        If the cash flows after year *n* also arrive mid-year, multiply the
+        terminal value by :math:`(1 + r)^{1/2}` and pass it as
+        ``terminal_value``.
 
     Returns
     -------
@@ -660,6 +675,7 @@ def property_dcf(
     >>> round(res.terminal_value / 1e6, 2), round(res.value / 1e6, 2)
     (116.81, 101.48)
     """
+    cash_flows, discount_rate = align_pandas(cash_flows, discount_rate)
     flows, index = as_1d(cash_flows, "cash_flows")
     n = flows.size
     if n == 0:
@@ -685,6 +701,7 @@ def property_dcf(
         ) from exc
     implied = float("nan")
     tv = 0.0
+    # A nan rate, growth or cap rate is missing, not invalid: it propagates.
     if stable_growth is not None:
         g = float(stable_growth)
         r = float(rates[-1])
@@ -694,13 +711,13 @@ def property_dcf(
             else float(terminal_cash_flow)
         )
         mask = domain_check(
-            not r > g, "the last discount_rate must be greater than stable_growth"
+            r <= g, "the last discount_rate must be greater than stable_growth"
         )
         tv = float("nan") if mask is not None else next_flow / (r - g)
         implied = float("nan") if mask is not None else r - g
-    elif exit_capitalization_rate is not None:
+    elif exit_capitalization_rate is not None and terminal_income is not None:
         cap = float(exit_capitalization_rate)
-        mask = domain_check(not cap > 0.0, "exit_capitalization_rate must be positive")
+        mask = domain_check(cap <= 0.0, "exit_capitalization_rate must be positive")
         tv = float("nan") if mask is not None else float(terminal_income) / cap
         implied = float("nan") if mask is not None else cap
     elif terminal_value is not None:
@@ -759,7 +776,7 @@ def capitalization_rate(net_operating_income: FloatLike, value: FloatLike) -> An
     """
     noi, v = prepare(net_operating_income, value)
     mask = domain_check(v <= 0.0, "value must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = noi / v
     return finalize(apply_mask(result, mask))
 
@@ -821,7 +838,7 @@ def implied_capitalization_rate(
         domain_check(r <= g, "discount_rate must be greater than growth"),
         domain_check(g <= -1.0, "growth must be greater than -1 (-100 %)"),
     )
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = r - g if income == "next" else (r - g) / (1.0 + g)
     return finalize(apply_mask(result, mask))
 
@@ -871,7 +888,7 @@ def direct_capitalization_value(
     """
     noi, cap = prepare(net_operating_income, capitalization_rate)
     mask = domain_check(cap <= 0.0, "capitalization_rate must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = noi / cap
     return finalize(apply_mask(result, mask))
 
@@ -904,12 +921,14 @@ class ComparablePropertyResult(Result):
         Average occupancy of the comparables.
     price_to_income : float
         Average price over operating income, over the comparables that
-        report it.
+        report a positive operating income.
     price_to_gross_income : float
-        Average price over gross income (the gross income multiplier).
+        Average price over gross income (the gross income multiplier), over
+        the comparables that report a positive gross income.
     comparables : pandas.DataFrame
         The comparables with the columns ``price_per_area``,
-        ``price_to_income`` and ``price_to_gross_income`` added.
+        ``price_to_income`` and ``price_to_gross_income`` added (``nan``
+        where the multiple is not meaningful or the data are missing).
     """
 
     value_from_area: Any
@@ -944,7 +963,8 @@ def comparable_property_value(
         One row per comparable sale with the columns ``price`` and ``area``
         and, optionally, ``occupancy``, ``net_operating_income`` and
         ``gross_income``. Missing values (``nan``) leave that comparable out
-        of the corresponding average.
+        of the corresponding average, and so does a zero or negative income
+        for the income multiples.
     area : float, array_like or pandas object
         Area of the property to value; must be positive.
     occupancy : float, array_like or pandas object, optional
@@ -966,7 +986,11 @@ def comparable_property_value(
         If ``comparables`` is not a DataFrame.
     ValueError
         If ``price`` or ``area`` is missing, or (under the default
-        ``invalid`` option) an area is not positive.
+        ``invalid`` option) an area is not positive. Under the ``"nan"`` and
+        ``"warn"`` options an invalid area blanks only the values per unit
+        of area (``value_from_area``, ``value_occupancy_adjusted`` and, for
+        a comparable's area, ``price_per_area``); the income values do not
+        use the areas.
 
     See Also
     --------
@@ -980,10 +1004,20 @@ def comparable_property_value(
     share growth and risk more closely than stocks in one industry, which
     makes the approach work better for real estate than for stocks.
 
+    A comparable that loses money has no meaningful price-to-income
+    multiple: its multiple is ``nan`` in ``comparables`` and it is left out
+    of the average, as the book drops firms with negative earnings from
+    averages of multiples (ch. 17, "Biases in estimating multiples"). The
+    average then describes the profitable comparables only; when many
+    comparables lose money, prefer the price per unit of area, or the
+    aggregate multiple (total price over total income of all comparables),
+    the book's remedy for that selection bias.
+
     References
     ----------
     .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
-       ch. 26, "Relative valuation" and illustration 26.3.
+       ch. 26, "Relative valuation" and illustration 26.3; ch. 17,
+       "Biases in estimating multiples".
 
     Examples
     --------
@@ -1028,11 +1062,11 @@ def comparable_property_value(
     price = table["price"].astype(float)
     comp_area = table["area"].astype(float)
     a, occ, noi, gross = prepare(area, occupancy, net_operating_income, gross_income)
-    mask = combine_masks(
-        domain_check(a <= 0.0, "area must be positive"),
-        domain_check(
-            bool((comp_area <= 0.0).any()), "the comparables' area must be positive"
-        ),
+    # Each mask blanks only the values computed from the input it checks:
+    # the areas enter the values per unit of area, not the income values.
+    area_mask = domain_check(a <= 0.0, "area must be positive")
+    comparable_mask = domain_check(
+        bool((comp_area <= 0.0).any()), "the comparables' area must be positive"
     )
 
     def _mean(series: pd.Series) -> float:
@@ -1040,19 +1074,21 @@ def comparable_property_value(
         values = values[np.isfinite(values)]
         return float(values.mean()) if values.size else float("nan")
 
-    with np.errstate(**_QUIET):
-        table["price_per_area"] = price / comp_area
-        table["price_to_income"] = (
-            price / table["net_operating_income"].astype(float)
-            if "net_operating_income" in table.columns
-            else np.nan
+    def _multiple(column: str) -> Any:
+        if column not in table.columns:
+            return np.nan
+        income = table[column].astype(float)
+        # Price over zero or negative income is not a meaningful multiple:
+        # those comparables are left out of the average (ch. 17).
+        return (price / income).where(income > 0.0)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        table["price_per_area"] = (price / comp_area).where(~(comp_area <= 0.0))
+        table["price_to_income"] = _multiple("net_operating_income")
+        table["price_to_gross_income"] = _multiple("gross_income")
+        per_area = (
+            _mean(table["price_per_area"]) if comparable_mask is None else float("nan")
         )
-        table["price_to_gross_income"] = (
-            price / table["gross_income"].astype(float)
-            if "gross_income" in table.columns
-            else np.nan
-        )
-        per_area = _mean(table["price_per_area"])
         mean_occ = _mean(table["occupancy"]) if "occupancy" in table.columns else np.nan
         to_income = _mean(table["price_to_income"])
         to_gross = _mean(table["price_to_gross_income"])
@@ -1061,10 +1097,10 @@ def comparable_property_value(
         value_income = noi * to_income if noi is not None else np.nan * a
         value_gross = gross * to_gross if gross is not None else np.nan * a
     return ComparablePropertyResult(
-        value_from_area=finalize(apply_mask(value_area, mask)),
-        value_occupancy_adjusted=finalize(apply_mask(value_occ, mask)),
-        value_from_income=finalize(apply_mask(value_income, mask)),
-        value_from_gross_income=finalize(apply_mask(value_gross, mask)),
+        value_from_area=finalize(apply_mask(value_area, area_mask)),
+        value_occupancy_adjusted=finalize(apply_mask(value_occ, area_mask)),
+        value_from_income=finalize(value_income),
+        value_from_gross_income=finalize(value_gross),
         price_per_area=per_area,
         mean_occupancy=float(mean_occ),
         price_to_income=to_income,
@@ -1180,7 +1216,7 @@ class HedonicPriceRegression(RegressorMixin, BaseEstimator):
             ols.coef_standard_error_, dtype=np.float64
         )
         self.intercept_standard_error_ = float(ols.intercept_standard_error_)
-        with np.errstate(**_QUIET):
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             self.t_values_ = self.coef_ / self.coef_standard_error_
             self.intercept_t_value_ = (
                 self.intercept_ / self.intercept_standard_error_
@@ -1191,6 +1227,10 @@ class HedonicPriceRegression(RegressorMixin, BaseEstimator):
         self.n_features_in_ = int(ols.n_features_in_)
         if hasattr(ols, "feature_names_in_"):
             self.feature_names_in_ = ols.feature_names_in_
+        elif hasattr(self, "feature_names_in_"):
+            # Refit on unnamed data: forget the names of an earlier fit, as
+            # scikit-learn does.
+            del self.feature_names_in_
         return self
 
     def predict(self, X: Any) -> Any:
@@ -1340,9 +1380,13 @@ def land_holding_npv(
         domain_check(k <= -1.0, "cost_of_capital must be greater than -1 (-100 %)"),
         domain_check(g <= -1.0, "appreciation must be greater than -1 (-100 %)"),
     )
-    with np.errstate(**_QUIET):
-        # Taxes of year t are tau V0 (1 + g)^(t - 1): a growing annuity.
-        taxes = tvm.growing_annuity_present_value(1.0, k, g, n)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # Taxes of year t are tau V0 (1 + g)^(t - 1): a growing annuity. The
+        # rates were checked above; nan stands in for the invalid ones so
+        # that the annuity does not report them a second time.
+        taxes = tvm.growing_annuity_present_value(
+            1.0, _nan_where(k, k <= -1.0), _nan_where(g, g <= -1.0), n
+        )
         result = v * (((1.0 + g) / (1.0 + k)) ** n - 1.0 - tau * taxes)
     return finalize(apply_mask(result, mask))
 
@@ -1532,6 +1576,12 @@ def asset_class_correlations() -> pd.DataFrame:
     this period and positively with inflation; the book warns that with
     securitization the correlations have risen, so the old advice to
     diversify into real estate may no longer hold.
+
+    As printed, the matrix is not positive semi-definite: its smallest
+    eigenvalue is about -0.04, so some portfolio would get a negative
+    variance from it. Read it pair by pair; before using it for portfolio
+    variances or simulations, replace it with the nearest valid
+    correlation matrix.
 
     References
     ----------

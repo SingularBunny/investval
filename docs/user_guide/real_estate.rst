@@ -133,6 +133,14 @@ terminal value as $166.81 million and the last present value as $90.93
 million, both misprints: the five present values add to $101.48 million
 only with $88.37 million.)
 
+Rents arrive through the year, and ``mid_year=True`` discounts the
+forecast cash flows from the middle of each year. The terminal value is
+not moved: the perpetuity (or the cap rate) values the later cash flows as
+end-of-year flows, and it is discounted from the end of year 5, as in
+:func:`investval.dcf.discount_cash_flows`. If those later cash flows also
+arrive through the year, multiply the terminal value by
+:math:`(1 + r)^{1/2}` and pass it as ``terminal_value``.
+
 To value the equity stake, discount the cash flows to equity at the cost of
 equity and subtract the debt from the terminal value. With an interest-only
 loan of 60 % of $101.48 million at 6.5 % the stake is worth $39.83 million
@@ -227,6 +235,13 @@ than its neighbours: weak management can be fixed by a buyer (pay closer to
 $111 million), a worse location or building cannot (pay closer to $81
 million).
 
+A comparable that loses money has no meaningful price-to-income multiple.
+The function leaves it out of the average (its multiple is ``nan`` in
+``res.comparables``), as the book drops firms with negative earnings from
+averages of multiples (ch. 17). The average then speaks for the profitable
+comparables only; when many comparables lose money, the price per square
+foot is the safer measure.
+
 A regression extends the comparison to several characteristics at once
 (:class:`investval.real_estate.HedonicPriceRegression`). Regressing the
 price per square foot of the eight buildings on their occupancy gives
@@ -280,7 +295,10 @@ and farmland; :func:`investval.real_estate.asset_class_correlations` (table
 26.2) their correlations in 1947-1982. Appraisal-based indices are smoothed,
 which understates their risk; REITs behave more like stocks; and as real
 estate has been securitized its correlation with financial assets has risen,
-so the old advice to diversify into real estate may no longer hold.
+so the old advice to diversify into real estate may no longer hold. As
+printed, table 26.2 is not a valid correlation matrix (one eigenvalue is
+negative, about -0.04): read it pair by pair, and replace it with the
+nearest valid correlation matrix before computing portfolio variances.
 
 Reference: A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
 ch. 26, "Valuing real estate".

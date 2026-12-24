@@ -93,8 +93,6 @@ __all__ = [
     "synergy_value",
 ]
 
-_QUIET = {"divide": "ignore", "invalid": "ignore", "over": "ignore"}
-
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -224,7 +222,7 @@ def acquisition_premium(
     mask = domain_check(
         m <= 0.0, "market_price must be positive for a relative premium"
     )
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = p / m - 1.0
     return finalize(apply_mask(result, mask))
 
@@ -318,7 +316,7 @@ def maximum_acquisition_premium(value: FloatLike, market_price: FloatLike) -> An
     """
     v, m = prepare(value, market_price)
     mask = domain_check(m <= 0.0, "market_price must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = v / m - 1.0
     return finalize(apply_mask(result, mask))
 
@@ -518,7 +516,7 @@ def acquisition_dcf(
     ratio = _scalar(stable_capex_to_depreciation, "stable_capex_to_depreciation")
 
     years = np.arange(1, n + 1)
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         growth = (1.0 + g) ** years
         revenue = revenue0 * growth
         ebit_after_tax = ebit * (1.0 - t) * growth
@@ -705,7 +703,7 @@ def delayed_synergy_value(
     discount_rate : float, array_like or pandas object
         Discount rate, the cost of capital of the combined firm.
     n_years : float, array_like or pandas object
-        Years before the synergy shows up.
+        Years before the synergy shows up; non-negative.
 
     Returns
     -------
@@ -715,8 +713,8 @@ def delayed_synergy_value(
     Raises
     ------
     ValueError
-        If ``discount_rate`` is not above -1 and the ``invalid`` option is
-        ``"raise"``.
+        If ``discount_rate`` is not above -1 or ``n_years`` is negative and
+        the ``invalid`` option is ``"raise"``.
 
     See Also
     --------
@@ -738,8 +736,11 @@ def delayed_synergy_value(
     1724.86
     """
     s, r, n = prepare(synergy, discount_rate, n_years)
-    mask = domain_check(r <= -1.0, "discount_rate must be greater than -1 (-100 %)")
-    with np.errstate(**_QUIET):
+    mask = combine_masks(
+        domain_check(r <= -1.0, "discount_rate must be greater than -1 (-100 %)"),
+        domain_check(n < 0.0, "n_years must be non-negative"),
+    )
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = s / (1.0 + r) ** n
     return finalize(apply_mask(result, mask))
 
@@ -757,12 +758,17 @@ def combined_operating_margin(
     revenue : array_like, pandas.Series or pandas.DataFrame
         Revenue of each firm, shaped like ``ebit``.
     cost_savings : float, array_like or pandas object, default 0.0
-        Annual pre-tax savings from economies of scale.
+        Annual pre-tax savings from economies of scale: one amount, or one
+        per scenario (a Series labelled by scenario, matched by label to
+        the rows of a DataFrame ``ebit``).
 
     Returns
     -------
     float, ndarray or pandas.Series
-        :math:`(\sum EBIT_i + \text{savings}) / \sum R_i`.
+        :math:`(\sum EBIT_i + \text{savings}) / \sum R_i`. The operating
+        income and revenue are summed over the firms first, so a Series of
+        firms and a Series of scenarios combine into one margin per
+        scenario.
 
     Raises
     ------
@@ -796,11 +802,12 @@ def combined_operating_margin(
     ... )
     0.0937
     """
-    e, r, c = prepare(ebit, revenue, cost_savings)
-    total_ebit = _firm_sum(e)
-    total_revenue = _firm_sum(r)
+    # Firm labels and scenario labels must not be aligned with each other:
+    # sum over the firms first, then bring in the per-scenario savings.
+    e, r = prepare(ebit, revenue)
+    total_ebit, total_revenue, c = prepare(_firm_sum(e), _firm_sum(r), cost_savings)
     mask = domain_check(total_revenue <= 0.0, "total revenue must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = (total_ebit + c) / total_revenue
     return finalize(apply_mask(result, mask))
 
@@ -824,7 +831,8 @@ class CombinedCostOfCapitalResult(Result):
         Debt-value-weighted average pre-tax cost of debt (``nan`` when no
         firm has debt).
     after_tax_cost_of_debt : float, ndarray or pandas.Series
-        Debt-value-weighted average after-tax cost of debt.
+        Debt-value-weighted average after-tax cost of debt (``nan`` when no
+        firm has debt).
     debt_to_capital : float, ndarray or pandas.Series
         Debt of the combined firm over its debt plus equity.
     value_weights : ndarray, pandas.Series or pandas.DataFrame
@@ -925,7 +933,7 @@ def combined_cost_of_capital(
     0.1076
     """
     ke, kd, t, e, d = prepare(cost_of_equity, cost_of_debt, tax_rate, equity, debt)
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         weighted_equity = _firm_sum(ke * e)
         weighted_debt = _firm_sum(kd * d)
         weighted_after_tax = _firm_sum(kd * (1.0 - t) * d)
@@ -937,6 +945,7 @@ def combined_cost_of_capital(
             domain_check(total <= 0.0, "total equity plus debt must be positive"),
         )
         firm_values = e + d
+        weights: Any
         if isinstance(firm_values, pd.DataFrame):
             weights = firm_values.div(firm_values.sum(axis=1), axis=0)
         elif isinstance(firm_values, pd.Series):
@@ -1103,7 +1112,7 @@ def combined_firm_value(
 
     values = np.empty((n + 1, k))
     values[n] = tv
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for j in range(n - 1, -1, -1):
             values[j] = (cf[j] + values[j + 1]) / (1.0 + rates[j])
         start = values[:n]
@@ -1129,7 +1138,7 @@ def combined_firm_value(
         stable_rates = _firm_vector(
             stable_discount_rates, firm_index, k, "stable_discount_rates"
         )
-        with np.errstate(**_QUIET):
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             stable = float(np.sum(tv * stable_rates) / tv.sum())
     columns = firm_index if firm_index is not None else pd.RangeIndex(k, name="firm")
     weight_table = pd.DataFrame(weights, index=base.projection.index, columns=columns)
@@ -1179,7 +1188,7 @@ def _discounted(
 ) -> tuple[np.ndarray, np.ndarray]:
     rates = _per_period(discount_rate, savings.size, "discount_rate")
     factors = np.asarray(tvm.cumulative_discount_factors(rates), dtype=np.float64)
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         return factors, savings * factors
 
 
@@ -1201,13 +1210,12 @@ def step_up_tax_benefit(
         Depreciation of each year without the write-up. A Series keeps its
         index (years) in the schedule.
     depreciation_after : array_like or pandas.Series of shape (n,)
-        Depreciation of each year after the write-up. Two Series are
-        matched by label.
-    tax_rate : float or array_like of shape (n,)
+        Depreciation of each year after the write-up.
+    tax_rate : float, array_like or pandas.Series of shape (n,)
         Marginal tax rate, in [0, 1].
-    discount_rate : float or array_like of shape (n,)
+    discount_rate : float, array_like or pandas.Series of shape (n,)
         Discount rate, normally the cost of capital of the firm; per-year
-        rates are compounded.
+        rates are compounded. Series inputs are matched by label (year).
 
     Returns
     -------
@@ -1252,8 +1260,8 @@ def step_up_tax_benefit(
     >>> round(res.total_tax_savings, 2), round(res.value, 2)
     (60.66, 41.76)
     """
-    depreciation_before, depreciation_after = align_pandas(
-        depreciation_before, depreciation_after
+    depreciation_before, depreciation_after, tax_rate, discount_rate = align_pandas(
+        depreciation_before, depreciation_after, tax_rate, discount_rate
     )
     before, index = as_1d(depreciation_before, "depreciation_before")
     after, index_after = as_1d(depreciation_after, "depreciation_after")
@@ -1307,11 +1315,11 @@ def nol_tax_benefit(
         Taxable income of the acquirer (or the combined firm) in each future
         year, before the target's loss; years with no taxable income shelter
         nothing. A Series keeps its index.
-    tax_rate : float or array_like of shape (n,)
+    tax_rate : float, array_like or pandas.Series of shape (n,)
         Marginal tax rate of the acquirer, in [0, 1].
-    discount_rate : float or array_like of shape (n,)
+    discount_rate : float, array_like or pandas.Series of shape (n,)
         Discount rate, the acquirer's cost of capital; per-year rates are
-        compounded.
+        compounded. Series inputs are matched by label (year).
     annual_limit : float, optional
         Largest loss that may be deducted in one year, where the tax law
         caps the use of acquired losses. ``None`` means no cap.
@@ -1365,6 +1373,9 @@ def nol_tax_benefit(
     >>> round(res.value, 2), float(res.schedule["ending_nol"].iloc[-1])
     (242.99, 1200.0)
     """
+    taxable_income, tax_rate, discount_rate = align_pandas(
+        taxable_income, tax_rate, discount_rate
+    )
     income, index = as_1d(taxable_income, "taxable_income")
     n = income.size
     if np.ndim(nol) != 0:
@@ -1525,7 +1536,7 @@ def exchange_ratio(
     """
     t, a = prepare(target_value_per_share, acquirer_value_per_share)
     mask = domain_check(a <= 0.0, "acquirer_value_per_share must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         result = t / a
     return finalize(apply_mask(result, mask))
 
@@ -1655,18 +1666,19 @@ def debt_schedule(
 
     Parameters
     ----------
-    principal : float or array_like of shape (k,)
+    principal : float, array_like or pandas.Series of shape (k,)
         Amount of each tranche at the start of year 1; non-negative.
-    interest_rate : float or array_like of shape (k,)
+    interest_rate : float, array_like or pandas.Series of shape (k,)
         Interest rate of each tranche on the debt outstanding at the start
         of the year.
-    repayment : float or array_like of shape (k,)
+    repayment : float, array_like or pandas.Series of shape (k,)
         Annual installment of each tranche (``0`` for a bullet loan not
         repaid within the schedule); the last installment is what is left.
     n_years : int
         Number of years in the schedule.
-    first_repayment_year : int or array_like of int, default 1
+    first_repayment_year : int, array_like of int or pandas.Series, default 1
         Year of the first installment of each tranche (1 = the first year).
+        Series tranche inputs are matched by label (the tranche names).
 
     Returns
     -------
@@ -1674,7 +1686,10 @@ def debt_schedule(
         One row per year (index ``year``, 1 to ``n_years``) with the totals
         over the tranches: ``beginning_debt``, ``interest_expense``,
         ``repayment``, ``ending_debt`` and ``interest_rate`` (interest over
-        beginning debt, the average pre-tax cost of debt of the year).
+        beginning debt, the average pre-tax cost of debt of the year;
+        ``nan`` in the years after the debt is repaid, when no debt is
+        outstanding - :func:`lbo_cost_of_capital` gives those years the
+        cost of equity).
 
     Raises
     ------
@@ -1715,6 +1730,9 @@ def debt_schedule(
     Name: 1, dtype: float64
     """
     n = _positive_int(n_years, "n_years")
+    principal, interest_rate, repayment, first_repayment_year = align_pandas(
+        principal, interest_rate, repayment, first_repayment_year
+    )
     try:
         p, rate, pay, first = np.broadcast_arrays(
             np.atleast_1d(np.asarray(principal, dtype=np.float64)),
@@ -1751,7 +1769,7 @@ def debt_schedule(
         columns=["beginning_debt", "interest_expense", "repayment", "ending_debt"],
         index=pd.RangeIndex(1, n + 1, name="year"),
     )
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         table["interest_rate"] = table["interest_expense"] / table["beginning_debt"]
     return table
 
@@ -1798,7 +1816,8 @@ def lbo_cost_of_capital(
     Parameters
     ----------
     debt : array_like or pandas.Series of shape (n,)
-        Debt outstanding at the start of each year.
+        Debt outstanding at the start of each year. Series among the
+        per-year inputs are matched by label (year).
     equity : array_like or pandas.Series of shape (n,)
         Value of equity at the start of each year; must be positive. The
         book uses estimated market values (which makes the computation
@@ -1814,11 +1833,15 @@ def lbo_cost_of_capital(
         Equity risk premium.
     cost_of_debt : float or array_like of shape (n,)
         Pre-tax cost of debt (for example the ``interest_rate`` of
-        :func:`debt_schedule`).
+        :func:`debt_schedule`). It is not needed in a year with no debt:
+        there the cost of debt may be ``nan`` and the cost of capital is
+        the cost of equity (with preferred stock, its weighted average with
+        the cost of preferred).
     preferred : float or array_like of shape (n,), default 0.0
         Preferred stock outstanding.
     cost_of_preferred : float or array_like of shape (n,), default 0.0
-        Cost of preferred stock.
+        Cost of preferred stock; not needed in a year with no preferred
+        stock.
     preferred_as_debt : bool, default True
         Lever the beta with preferred stock counted as debt,
         :math:`\beta_U [1 + (1 - t)(D + PS)/E]`, as the book's illustration
@@ -1884,7 +1907,27 @@ def lbo_cost_of_capital(
     >>> res.cost_of_capital.round(4).tolist()
     [0.13, 0.1329]
     """
-    debt, equity, preferred = align_pandas(debt, equity, preferred)
+    (
+        debt,
+        equity,
+        preferred,
+        unlevered_beta,
+        tax_rate,
+        riskfree_rate,
+        equity_risk_premium,
+        cost_of_debt,
+        cost_of_preferred,
+    ) = align_pandas(
+        debt,
+        equity,
+        preferred,
+        unlevered_beta,
+        tax_rate,
+        riskfree_rate,
+        equity_risk_premium,
+        cost_of_debt,
+        cost_of_preferred,
+    )
     d, index = as_1d(debt, "debt")
     e, index_e = as_1d(equity, "equity")
     if index is None:
@@ -1902,7 +1945,7 @@ def lbo_cost_of_capital(
     kd = _per_period(cost_of_debt, n, "cost_of_debt")
     kps = _per_period(cost_of_preferred, n, "cost_of_preferred")
     mask = domain_check(e <= 0.0, "equity must be positive")
-    with np.errstate(**_QUIET):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         total = d + e + ps
         if preferred_as_debt:
             beta = lever_beta(bu, (d + ps) / e, t)
@@ -1910,16 +1953,23 @@ def lbo_cost_of_capital(
             beta = lever_beta(bu, d / e, t) + bu * ps / e
         ke = capm_cost_of_equity(rf, beta, erp)
         kd_after_tax = kd * (1.0 - t)
-        k = (ke * e + kd_after_tax * d + kps * ps) / total
+        # A source of capital with no weight adds nothing, even when its cost
+        # is undefined (the interest rate of a repaid loan is 0 / 0).
+        debt_term = np.where(d == 0.0, 0.0, kd_after_tax * d)
+        preferred_term = np.where(ps == 0.0, 0.0, kps * ps)
+        k = (ke * e + debt_term + preferred_term) / total
+        weights = {
+            "debt_to_capital": d / total,
+            "equity_to_capital": e / total,
+            "preferred_to_capital": ps / total,
+        }
     beta, ke, k = (apply_mask(x, mask) for x in (beta, ke, k))
     schedule = pd.DataFrame(
         {
             "debt": d,
             "equity": e,
             "preferred": ps,
-            "debt_to_capital": d / total,
-            "equity_to_capital": e / total,
-            "preferred_to_capital": ps / total,
+            **weights,
             "levered_beta": beta,
             "cost_of_equity": ke,
             "after_tax_cost_of_debt": kd_after_tax,
@@ -2054,8 +2104,9 @@ def lbo_valuation(
     rates = _per_period(cost_of_capital, n1, "cost_of_capital")
     g = _scalar(stable_growth, "stable_growth")
     k_stable = float(rates[-1])
+    # A nan rate or growth is missing, not invalid: it propagates.
     mask = domain_check(
-        not k_stable > g,
+        k_stable <= g,
         "the stable cost of capital must be greater than stable_growth",
     )
     terminal = float("nan") if mask is not None else float(flows[-1] / (k_stable - g))

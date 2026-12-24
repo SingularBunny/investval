@@ -124,8 +124,9 @@ discount rate.
 
 Compaq on its own (illustration 25.3) was worth $38,546.91 million. The
 combined firm saves $100 million a year, which lifts its pre-tax margin
-from 9.11 % to 9.37 % (:func:`investval.acquisitions.combined_operating_margin`),
-and grows 10.5 % instead of 10 %. Its unlevered beta is the average of the
+from 9.11 % to 9.37 % (:func:`investval.acquisitions.combined_operating_margin`;
+the firms' operating income and revenue are summed first, so the savings
+can be a Series of scenarios), and grows 10.5 % instead of 10 %. Its unlevered beta is the average of the
 two firms' unlevered betas weighted by their values, relevered at the
 combined debt-to-equity ratio of 13.64 %
 (:func:`investval.cost_of_capital.bottom_up_beta`):
@@ -142,6 +143,15 @@ combined debt-to-equity ratio of 13.64 %
    >>> beta = bottom_up_beta([1.07, 1.17], [4.5, 38.6], 0.1364, 0.36).levered_beta
    >>> round(margin, 4), round(beta, 2)
    (0.0937, 1.26)
+   >>> import pandas as pd
+   >>> combined_operating_margin(
+   ...     pd.Series({"Compaq": 2987.0, "Digital": 522.0}),
+   ...     pd.Series({"Compaq": 25_484.0, "Digital": 13_046.0}),
+   ...     cost_savings=pd.Series({"no savings": 0.0, "savings": 100.0}),
+   ... ).round(4)
+   no savings    0.0911
+   savings       0.0937
+   dtype: float64
    >>> k = wacc(0.1293, 0.05, 0.0, 0.12)
    >>> combined = acquisition_dcf(
    ...     margin * 38_530.0, 0.36, 38_530.0, 729.0 + 475.0, 545.0 + 461.0, 0.15,
@@ -298,6 +308,13 @@ The book prints $820.21 million, from the costs of capital rounded to
 0.01 %. The equity values in the weights are themselves values (circular);
 the book's footnote suggests book equity - last year's plus net income -
 as a non-circular alternative.
+
+Once all the debt is repaid, the schedule's ``interest_rate`` (interest
+over debt) is ``nan`` for want of debt;
+``lbo_cost_of_capital`` accepts it, because a source of capital with no
+weight adds nothing: with no debt the cost of capital is the cost of
+equity. Pandas inputs are matched by label (years, or tranche names in
+``debt_schedule``), so a Series of rates in another order still lines up.
 
 Pitfalls the book warns about
 =============================

@@ -294,3 +294,47 @@ class TestArtTables:
 def test_public_names_are_documented():
     for name in oa.__all__:
         assert getattr(oa, name).__doc__
+
+
+# ---------------------------------------------------------------------------
+# Regression tests of the finishing round: invalid inputs mask consistently
+# ---------------------------------------------------------------------------
+class TestSplitCashFlowMasks:
+    def test_invalid_fractions_blank_every_output(self):
+        with iv.config_context(invalid="nan"):
+            res = split_cash_flow_value([100.0, 100.0], [0.7, 0.7], [0.1, 0.1])
+        assert np.isnan(res.value)
+        assert np.isnan(res.component_values).all()
+        assert res.cash_flows.isna().all().all()
+        assert res.present_values.isna().all().all()
+
+    def test_negative_fraction_blanks_every_output(self):
+        with iv.config_context(invalid="nan"):
+            res = split_cash_flow_value(
+                pd.Series([100.0], index=[2027]),
+                pd.Series({"stable": 1.2, "volatile": -0.2}),
+                0.1,
+            )
+        assert np.isnan(res.value)
+        assert res.component_values.isna().all()
+        assert res.present_values.isna().all().all()
+        assert list(res.present_values.columns) == ["stable", "volatile"]
+
+    def test_invalid_rate_blanks_its_component_only(self):
+        with iv.config_context(invalid="nan"):
+            res = split_cash_flow_value([100.0], [0.4, 0.6], [0.1, -1.5])
+        assert np.isnan(res.value)
+        assert res.component_values[0] == pytest.approx(40.0 / 1.1)
+        assert np.isnan(res.component_values[1])
+        assert res.present_values.iloc[0, 0] == pytest.approx(40.0 / 1.1)
+        assert np.isnan(res.present_values.iloc[0, 1])
+        # The cash flows do not depend on the rates.
+        assert_allclose(res.cash_flows.iloc[0], [40.0, 60.0])
+
+
+def test_one_invalid_value_blanks_only_its_column():
+    value = pd.DataFrame({"A": [1.0], "B": [2.0]})
+    with iv.config_context(invalid="nan"):
+        out = key_person_value(pd.Series({"A": 1.0, "B": -2.0}), value, relative=True)
+    assert out["A"].tolist() == [0.0]
+    assert out["B"].isna().all()

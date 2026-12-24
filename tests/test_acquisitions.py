@@ -1207,3 +1207,144 @@ class TestLeveragedBuyout:
 def test_public_names_are_documented():
     for name in acq.__all__:
         assert getattr(acq, name).__doc__
+
+
+# ---------------------------------------------------------------------------
+# Regression tests of the finishing round: labels, missing and invalid inputs
+# ---------------------------------------------------------------------------
+YEARS = pd.Index([1980, 1981], name="year")
+REVERSED_YEARS = pd.Index([1981, 1980], name="year")
+
+
+class TestPerYearInputsMatchedByLabel:
+    """Per-year pandas inputs are paired by label, never by position."""
+
+    def test_step_up_tax_rate_by_year(self):
+        before = pd.Series([0.0, 0.0], index=YEARS)
+        after = pd.Series([10.0, 10.0], index=YEARS)
+        tax = pd.Series([0.0, 0.40], index=REVERSED_YEARS)  # 40 % in 1980 only
+        res = step_up_tax_benefit(before, after, tax, 0.10)
+        assert_allclose(res.schedule["tax_savings"], [4.0, 0.0])
+        assert res.value == pytest.approx(4.0 / 1.10)
+
+    def test_step_up_discount_rate_by_year(self):
+        before = pd.Series([0.0, 0.0], index=YEARS)
+        after = pd.Series([10.0, 10.0], index=YEARS)
+        rates = pd.Series([0.50, 0.0], index=REVERSED_YEARS)  # 0 % in 1980
+        res = step_up_tax_benefit(before, after, 0.40, rates)
+        assert_allclose(res.schedule["discount_factor"], [1.0, 1.0 / 1.5])
+        assert res.value == pytest.approx(4.0 + 4.0 / 1.5)
+
+    def test_nol_tax_rate_by_year(self):
+        income = pd.Series([50.0, 50.0], index=YEARS)
+        tax = pd.Series([0.0, 0.40], index=REVERSED_YEARS)
+        res = nol_tax_benefit(100.0, income, tax, 0.10)
+        assert_allclose(res.schedule["tax_savings"], [20.0, 0.0])
+        assert res.value == pytest.approx(20.0 / 1.10)
+
+    def test_lbo_cost_of_debt_by_year(self):
+        debt = pd.Series([50.0, 50.0], index=YEARS)
+        equity = pd.Series([100.0, 100.0], index=YEARS)
+        cost_of_debt = pd.Series([0.20, 0.05], index=REVERSED_YEARS)
+        res = lbo_cost_of_capital(debt, equity, 1.0, 0.0, 0.05, 0.05, cost_of_debt)
+        assert_allclose(res.schedule["after_tax_cost_of_debt"], [0.05, 0.20])
+        assert list(res.cost_of_capital.index) == [1980, 1981]
+
+    def test_debt_schedule_tranches_by_label(self):
+        principal = pd.Series({"bank": 100.0, "notes": 50.0})
+        rate = pd.Series({"notes": 0.20, "bank": 0.10})
+        sched = debt_schedule(principal, rate, 0.0, 1)
+        assert sched["interest_expense"].iloc[0] == pytest.approx(20.0)
+
+
+class TestRepaidDebt:
+    def test_cost_of_capital_is_cost_of_equity_once_debt_is_repaid(self):
+        # Once the debt is repaid the schedule has no interest rate (0 / 0);
+        # with no debt the cost of capital is the cost of equity.
+        sched = debt_schedule(100.0, 0.10, 50.0, 4)
+        assert sched["interest_rate"].iloc[2:].isna().all()
+        res = lbo_cost_of_capital(
+            sched["beginning_debt"],
+            [100.0] * 4,
+            1.0,
+            0.4,
+            0.05,
+            0.05,
+            sched["interest_rate"],
+        )
+        assert np.isfinite(res.cost_of_capital).all()
+        assert_allclose(res.cost_of_capital.iloc[2:], 0.10)
+        assert_allclose(res.schedule["cost_of_equity"].iloc[2:], 0.10)
+
+    def test_preferred_with_no_cost_when_there_is_none(self):
+        res = lbo_cost_of_capital(
+            [50.0], [100.0], 1.0, 0.0, 0.05, 0.05, 0.08, cost_of_preferred=np.nan
+        )
+        k = (0.05 + 1.5 * 0.05) * 100.0 / 150.0 + 0.08 * 50.0 / 150.0
+        assert res.cost_of_capital[0] == pytest.approx(k)
+
+    def test_missing_cost_of_debt_with_debt_propagates(self):
+        res = lbo_cost_of_capital([50.0], [100.0], 1.0, 0.4, 0.05, 0.05, np.nan)
+        assert np.isnan(res.cost_of_capital[0])
+
+    def test_zero_capital_nan_policy_is_silent(self):
+        # No RuntimeWarning (warnings are errors here) for 0 / 0 weights.
+        with iv.config_context(invalid="nan"):
+            res = lbo_cost_of_capital([0.0], [0.0], 1.0, 0.4, 0.05, 0.05, 0.08)
+        assert np.isnan(res.cost_of_capital[0])
+        assert np.isnan(res.schedule["debt_to_capital"].iloc[0])
+
+
+class TestMissingIsNotInvalid:
+    def test_lbo_nan_stable_rate_propagates(self):
+        res = lbo_valuation([1.0, 2.0], [0.1, np.nan], 0.03)
+        assert np.isnan(res.terminal_value)
+        assert np.isnan(res.value)
+
+    def test_lbo_nan_stable_growth_propagates(self):
+        assert np.isnan(lbo_valuation([1.0, 2.0], [0.1, 0.1], np.nan).value)
+
+
+class TestFirmAndScenarioInputs:
+    """Firm-level inputs are summed over firms before scenario inputs join."""
+
+    def test_margin_firm_series_and_scenario_savings(self):
+        ebit = pd.Series({"Compaq": 2987.0, "Digital": 522.0})
+        revenue = pd.Series({"Digital": 13_046.0, "Compaq": 25_484.0})
+        savings = pd.Series({"none": 0.0, "base": 100.0})
+        margin = combined_operating_margin(ebit, revenue, cost_savings=savings)
+        assert list(margin.index) == ["none", "base"]
+        assert_allclose(margin, [3509.0 / 38_530.0, 3609.0 / 38_530.0])
+
+    def test_margin_scenario_rows_and_scenario_savings(self):
+        ebit = pd.DataFrame({"A": [10.0, 12.0], "B": [5.0, 6.0]}, index=["low", "high"])
+        revenue = pd.Series({"B": 50.0, "A": 100.0})
+        savings = pd.Series({"high": 3.0, "low": 0.0})
+        margin = combined_operating_margin(ebit, revenue, cost_savings=savings)
+        assert margin["low"] == pytest.approx(15.0 / 150.0)
+        assert margin["high"] == pytest.approx(21.0 / 150.0)
+
+    def test_margin_array_firms_and_scenario_savings(self):
+        margin = combined_operating_margin(
+            [2987.0, 522.0], [25_484.0, 13_046.0], cost_savings=[0.0, 100.0]
+        )
+        assert_allclose(margin, [3509.0 / 38_530.0, 3609.0 / 38_530.0])
+
+
+def test_delayed_synergy_negative_delay_is_invalid():
+    with pytest.raises(ValueError, match="n_years"):
+        delayed_synergy_value(100.0, 0.10, -2)
+    with iv.config_context(invalid="nan"):
+        assert np.isnan(delayed_synergy_value(100.0, 0.10, -2))
+    with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+        delayed_synergy_value(100.0, 0.10, -2)
+
+
+@pytest.mark.parametrize("func", [maximum_acquisition_premium, exchange_ratio])
+def test_one_invalid_price_blanks_only_its_column(func):
+    value = pd.DataFrame({"A": [100.0, 120.0], "B": [50.0, 60.0]}, index=["s1", "s2"])
+    price = pd.Series({"A": 75.0, "B": 0.0})
+    with iv.config_context(invalid="nan"):
+        out = func(value, price)
+    assert out["A"].notna().all()
+    assert out["B"].isna().all()
