@@ -8,23 +8,34 @@ from hypothesis import strategies as st
 from numpy.testing import assert_allclose
 
 import investval as iv
+from investval import tvm
 from investval.exceptions import InvalidInputWarning, NotFittedError
 from investval.growth import (
+    GrowthRangeResult,
     HistoricalGrowth,
+    LogLinearGrowthResult,
     QuarterlyEarningsModel,
+    RealGrowthResult,
+    ShrinkageResult,
     compound_growth_rate,
+    deflated_growth,
     earnings_growth_rate,
+    empirical_bayes_shrinkage,
     equity_reinvestment_rate,
     fundamental_growth_ebit,
     fundamental_growth_eps,
     fundamental_growth_net_income,
+    growth_range,
+    log_linear_growth,
     marginal_return,
+    real_growth,
     reinvestment_from_sales_to_capital,
     reinvestment_rate,
     return_on_capital,
     revenue_growth_from_market_share,
     revenue_projection,
     roe_from_roc,
+    slope_standard_error,
     transition_path,
     weighted_growth_estimate,
 )
@@ -810,3 +821,633 @@ class TestWeightedGrowthEstimate:
             weighted_growth_estimate([0.1, 0.2], [0.0, 0.0])
         with pytest.raises(ValueError, match="length"):
             weighted_growth_estimate([0.1, 0.2], [1.0])
+
+
+# ---------------------------------------------------------------------------
+# Addition to the book: price growth from small samples
+# ---------------------------------------------------------------------------
+
+DAYS_PER_YEAR = 365.25
+
+
+def _years(index: pd.DatetimeIndex) -> np.ndarray:
+    return np.asarray((index - index[0]).days, dtype=float) / DAYS_PER_YEAR
+
+
+def _exponential(growth, start="2024-01-01", periods=24, freq="MS", base=100.0):
+    """Series growing at exactly ``growth`` a year, on actual calendar days."""
+    dates = pd.date_range(start, periods=periods, freq=freq)
+    return pd.Series(base * (1.0 + growth) ** _years(dates), index=dates)
+
+
+def _noisy(growth, noise, *, periods=36, freq="MS", seed=0):
+    series = _exponential(growth, periods=periods, freq=freq)
+    rng = np.random.default_rng(seed)
+    return series * np.exp(noise * rng.standard_normal(series.size))
+
+
+class TestLogLinearGrowth:
+    def test_exact_exponential_growth_is_recovered(self):
+        fit = log_linear_growth(_exponential(0.21))
+        assert isinstance(fit, LogLinearGrowthResult)
+        assert type(fit.growth) is float and type(fit.n_obs) is int
+        assert type(fit.spans_zero) is bool
+        assert fit.growth == pytest.approx(0.21, abs=1e-12)
+        assert fit.log_growth == pytest.approx(np.log(1.21), abs=1e-12)
+        assert fit.standard_error == pytest.approx(0.0, abs=1e-12)
+        assert fit.low == pytest.approx(0.21, abs=1e-9)
+        assert fit.high == pytest.approx(0.21, abs=1e-9)
+        assert fit.r_squared == pytest.approx(1.0)
+        assert fit.n_obs == 24
+        assert fit.n_years == pytest.approx(_years(_exponential(0.21).index)[-1])
+        assert not fit.spans_zero
+
+    def test_matches_ordinary_least_squares(self):
+        from scipy import stats
+
+        prices = _noisy(0.08, 0.05)
+        fit = log_linear_growth(prices, confidence=0.90)
+        ols = stats.linregress(_years(prices.index), np.log(prices.to_numpy()))
+        assert fit.log_growth == pytest.approx(ols.slope)
+        assert fit.standard_error == pytest.approx(ols.stderr)
+        assert fit.r_squared == pytest.approx(ols.rvalue**2)
+        half = stats.t.ppf(0.95, prices.size - 2) * ols.stderr
+        assert fit.low == pytest.approx(np.expm1(ols.slope - half))
+        assert fit.high == pytest.approx(np.expm1(ols.slope + half))
+        assert fit.confidence == 0.90
+
+    def test_times_in_years_for_arrays(self):
+        prices = _noisy(0.08, 0.05)
+        from_series = log_linear_growth(prices)
+        from_array = log_linear_growth(prices.to_numpy(), _years(prices.index))
+        assert from_array.growth == pytest.approx(from_series.growth)
+        assert from_array.standard_error == pytest.approx(from_series.standard_error)
+
+    def test_dataframe_one_fit_per_column_skipping_gaps(self):
+        a = _noisy(0.08, 0.05, seed=1)
+        b = _noisy(-0.03, 0.02, seed=2)
+        b.iloc[[3, 10, 11]] = np.nan
+        fit = log_linear_growth(pd.DataFrame({"a": a, "b": b}))
+        assert isinstance(fit.growth, pd.Series)
+        assert list(fit.growth.index) == ["a", "b"]
+        assert fit.growth["a"] == pytest.approx(log_linear_growth(a).growth)
+        assert fit.growth["b"] == pytest.approx(log_linear_growth(b.dropna()).growth)
+        assert fit.n_obs.tolist() == [36, 33]
+        assert fit.spans_zero.dtype == bool
+
+    def test_two_dimensional_array_gives_arrays(self):
+        a, b = _noisy(0.08, 0.05, seed=1), _noisy(0.02, 0.05, seed=2)
+        values = np.column_stack([a.to_numpy(), b.to_numpy()])
+        fit = log_linear_growth(values, _years(a.index))
+        assert isinstance(fit.growth, np.ndarray) and fit.growth.shape == (2,)
+        assert fit.growth[1] == pytest.approx(log_linear_growth(b).growth)
+
+    def test_more_observations_give_a_narrower_range(self):
+        # The interval shrinks as the sample grows: that makes it a
+        # measurement, unlike a fixed "plus or minus two points".
+        monthly = log_linear_growth(_noisy(0.08, 0.05, periods=36, freq="MS"))
+        weekly = log_linear_growth(_noisy(0.08, 0.05, periods=156, freq="W"))
+        assert weekly.high - weekly.low < monthly.high - monthly.low
+
+    def test_range_is_asymmetric_and_bounded_below(self):
+        # Computed on the log scale: a price cannot fall by more than 100 %.
+        fit = log_linear_growth(_noisy(0.20, 0.30, periods=15))
+        assert fit.high - fit.growth > fit.growth - fit.low
+        assert fit.low > -1.0
+
+    def test_window_shorter_than_a_year_is_not_annualised(self):
+        short = _exponential(0.10, periods=6)
+        with pytest.raises(ValueError, match="min_years"):
+            log_linear_growth(short)
+        assert log_linear_growth(short, min_years=0.0).growth == pytest.approx(0.10)
+        with iv.config_context(invalid="nan"):
+            fit = log_linear_growth(short)
+        assert np.isnan(fit.growth) and np.isnan(fit.low) and fit.spans_zero
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            log_linear_growth(short)
+
+    def test_policies(self):
+        prices = _exponential(0.10)
+        bad = prices.copy()
+        bad.iloc[4] = 0.0
+        with pytest.raises(ValueError, match="positive"):
+            log_linear_growth(bad)
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(log_linear_growth(bad).growth)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            log_linear_growth(bad)
+        with pytest.raises(ValueError, match="three observations"):
+            log_linear_growth(prices.iloc[[0, -1]])
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(log_linear_growth(prices.iloc[[0, -1]]).growth)
+
+    def test_structural_errors(self):
+        with pytest.raises(TypeError, match="times"):
+            log_linear_growth([100.0, 110.0, 121.0])
+        with pytest.raises(ValueError, match="times"):
+            log_linear_growth([100.0, 110.0, 121.0], [0.0, 1.0])
+        with pytest.raises(ValueError, match="confidence"):
+            log_linear_growth(_exponential(0.1), confidence=1.5)
+
+    @given(
+        growth=st.floats(-0.6, 1.5),
+        periods=st.integers(13, 60),
+    )
+    def test_identity_exact_growth(self, growth, periods):
+        fit = log_linear_growth(_exponential(growth, periods=periods))
+        assert fit.growth == pytest.approx(growth, abs=1e-9)
+        assert fit.standard_error == pytest.approx(0.0, abs=1e-9)
+
+
+class TestSlopeStandardError:
+    @given(seed=st.integers(0, 10_000), n=st.integers(4, 80))
+    def test_identity_with_ordinary_least_squares(self, seed, n):
+        from scipy import stats
+
+        rng = np.random.default_rng(seed)
+        t = np.arange(n, dtype=float)
+        y = 0.05 * t + rng.standard_normal(n)
+        ols = stats.linregress(t, y)
+        if ols.rvalue**2 < 1e-9:
+            return
+        se = slope_standard_error(ols.slope, ols.rvalue**2, n)
+        assert se == pytest.approx(ols.stderr, rel=1e-6)
+
+    def test_higher_r_squared_means_smaller_error(self):
+        weak, strong = slope_standard_error(0.086, [0.05, 0.60], 50)
+        assert strong < weak
+
+    def test_kinds(self):
+        out = slope_standard_error(
+            pd.Series([0.08, 0.10], index=["x", "y"]),
+            0.3,
+            pd.Series({"y": 60, "x": 40}),
+        )
+        assert list(out.index) == ["x", "y"]
+        assert out["x"] == pytest.approx(slope_standard_error(0.08, 0.3, 40))
+        grid = slope_standard_error(0.08, np.array([0.1, 0.5])[:, None], [10, 50, 200])
+        assert grid.shape == (2, 3)
+        assert type(slope_standard_error(0.08, 0.3, 40)) is float
+
+    def test_perfect_fit_has_zero_error(self):
+        assert slope_standard_error(0.08, 1.0, 10) == 0.0
+
+    @pytest.mark.parametrize(
+        ("slope", "r_squared", "n_obs", "match"),
+        [
+            (0.08, 0.0, 50, "r_squared"),
+            (0.08, 1.2, 50, "r_squared"),
+            (0.08, 0.3, 2, "n_obs"),
+            (0.0, 0.3, 50, "slope"),
+        ],
+    )
+    def test_policies(self, slope, r_squared, n_obs, match):
+        with pytest.raises(ValueError, match=match):
+            slope_standard_error(slope, r_squared, n_obs)
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(slope_standard_error(slope, r_squared, n_obs))
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            slope_standard_error(slope, r_squared, n_obs)
+
+
+class TestGrowthRange:
+    def test_estimate_is_kept_and_bracketed(self):
+        out = growth_range(0.0934, 0.012, df=142)
+        assert isinstance(out, GrowthRangeResult)
+        assert out.estimate == 0.0934
+        assert out.low < out.estimate < out.high
+        assert type(out.low) is float and type(out.spans_zero) is bool
+
+    def test_agrees_with_log_linear_growth(self):
+        fit = log_linear_growth(_noisy(0.08, 0.05), confidence=0.9)
+        out = growth_range(
+            fit.growth,
+            fit.standard_error,
+            df=fit.n_obs - 2,
+            confidence=0.9,
+            n_years=fit.n_years,
+        )
+        assert out.low == pytest.approx(fit.low)
+        assert out.high == pytest.approx(fit.high)
+        assert out.spans_zero == fit.spans_zero
+
+    def test_normal_quantile_without_degrees_of_freedom(self):
+        out = growth_range(0.10, 0.02)
+        z = 1.959963984540054
+        assert out.low == pytest.approx(np.expm1(np.log1p(0.10) - z * 0.02))
+        assert out.high == pytest.approx(np.expm1(np.log1p(0.10) + z * 0.02))
+
+    def test_from_stored_r_squared_and_count(self):
+        # Only the growth, R^2 and the number of points are stored: the
+        # standard error follows from them exactly.
+        def width(g, r2, n):
+            se = slope_standard_error(np.log1p(g), r2, n)
+            out = growth_range(g, se, df=n - 2)
+            return out.high - out.low
+
+        assert width(0.09, 0.2, 200) < width(0.09, 0.2, 10)
+        assert width(0.09, 0.6, 50) < width(0.09, 0.05, 50)
+
+    def test_spans_zero(self):
+        # The practical question: is the asset getting dearer at all?
+        wide = growth_range(0.03, slope_standard_error(np.log1p(0.03), 0.02, 40), df=38)
+        assert wide.spans_zero
+        sure = growth_range(
+            0.09, slope_standard_error(np.log1p(0.09), 0.8, 200), df=198
+        )
+        assert not sure.spans_zero and sure.low > 0
+        falling = growth_range(-0.09, 0.01, df=50)
+        assert not falling.spans_zero and falling.high < 0
+        # An unknown range cannot show that growth differs from zero.
+        assert growth_range(np.nan, 0.01).spans_zero
+
+    def test_kinds(self):
+        g = pd.Series([0.05, 0.10], index=["a", "b"])
+        out = growth_range(g, 0.02, df=30)
+        assert list(out.low.index) == ["a", "b"]
+        assert out.spans_zero.dtype == bool
+        assert out.estimate.equals(g)
+        grid = growth_range(np.array([0.0, 0.05, 0.1]), np.array([[0.01], [0.05]]))
+        assert grid.low.shape == (2, 3) and grid.estimate.shape == (2, 3)
+
+    def test_window_shorter_than_a_year(self):
+        with pytest.raises(ValueError, match="min_years"):
+            growth_range(0.10, 0.02, n_years=0.5)
+        with iv.config_context(invalid="nan"):
+            out = growth_range(0.10, 0.02, n_years=0.5)
+        assert np.isnan(out.low) and out.spans_zero
+        assert np.isfinite(growth_range(0.10, 0.02, n_years=0.5, min_years=0.25).low)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"growth": -1.0, "standard_error": 0.02}, "growth"),
+            ({"growth": 0.1, "standard_error": -0.02}, "standard_error"),
+            ({"growth": 0.1, "standard_error": 0.02, "df": 0}, "df"),
+        ],
+    )
+    def test_policies(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            growth_range(**kwargs)
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(growth_range(**kwargs).low)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            growth_range(**kwargs)
+
+
+def _monthly_index(rate, start="2023-01-01", end="2026-10-01", skip=()):
+    dates = pd.date_range(start, end, freq="MS")
+    dates = dates[~dates.isin(pd.DatetimeIndex(skip))]
+    t = np.asarray((dates - pd.Timestamp(start)).days, dtype=float) / DAYS_PER_YEAR
+    return pd.Series(100.0 * (1.0 + rate) ** t, index=dates)
+
+
+def _prices_21(start="2025-03-01", periods=19):
+    return _exponential(0.21, start=start, periods=periods)
+
+
+class TestRealGrowth:
+    def test_fisher_identity_on_the_same_window(self):
+        prices = _prices_21()  # March 2025 - September 2026
+        out = real_growth(prices, _monthly_index(0.10))
+        assert isinstance(out, RealGrowthResult)
+        assert out.nominal_growth == pytest.approx(0.21, abs=1e-9)
+        assert out.inflation == pytest.approx(0.10, abs=1e-9)
+        assert out.growth == pytest.approx(0.10, abs=1e-9)
+        assert out.growth == pytest.approx(tvm.nominal_to_real(0.21, 0.10))
+        assert out.index_end == pd.Timestamp("2026-09-01")
+        assert type(out.growth) is float and type(out.spans_zero) is bool
+
+    def test_interval_deflates_the_nominal_interval(self):
+        prices = _noisy(0.12, 0.04)
+        index = _monthly_index(0.05, start="2023-06-01", end="2027-01-01")
+        out = real_growth(prices, index)
+        nominal = log_linear_growth(prices)
+        assert out.low == pytest.approx(tvm.nominal_to_real(nominal.low, out.inflation))
+        assert out.high == pytest.approx(
+            tvm.nominal_to_real(nominal.high, out.inflation)
+        )
+        assert out.standard_error == pytest.approx(nominal.standard_error)
+
+    def test_publication_lag_up_to_three_months_is_tolerated(self):
+        prices = _prices_21()  # ends September 2026
+        ends_june = _monthly_index(0.10, end="2026-06-01")
+        assert real_growth(prices, ends_june).growth == pytest.approx(0.10, abs=1e-9)
+        assert real_growth(prices, ends_june).index_end == pd.Timestamp("2026-06-01")
+        ends_may = _monthly_index(0.10, end="2026-05-01")
+        with pytest.raises(ValueError, match="max_lag_months"):
+            real_growth(prices, ends_may)
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(real_growth(prices, ends_may).growth)
+        with pytest.raises(ValueError, match="max_lag_months"):
+            real_growth(prices, ends_june, max_lag_months=0)
+
+    def test_missing_month_inside_the_window_is_fine(self):
+        # A statistics office may skip a month (no October 2025 CPI in the US).
+        index = _monthly_index(0.03, skip=["2025-10-01"])
+        out = real_growth(_prices_21(), index)
+        assert out.inflation == pytest.approx(0.03, abs=1e-9)
+
+    def test_index_starting_after_the_window_is_refused(self):
+        index = _monthly_index(0.03, start="2025-06-01")
+        with pytest.raises(ValueError, match="price_index"):
+            real_growth(_prices_21(), index)
+
+    def test_window_ends_at_the_last_price_date(self):
+        # No inflation until September 2026, then a jump: the jump falls
+        # after the last price and must not enter the window.
+        dates = pd.date_range("2023-01-01", "2026-12-01", freq="MS")
+        level = np.where(dates <= "2026-09-01", 100.0, 200.0)
+        out = real_growth(_prices_21(), pd.Series(level, index=dates))
+        assert out.growth == pytest.approx(0.21, abs=1e-9)
+
+    def test_policies_and_structure(self):
+        index = _monthly_index(0.03)
+        bad = index.copy()
+        bad.iloc[30] = -1.0
+        with pytest.raises(ValueError, match="price_index must be positive"):
+            real_growth(_prices_21(), bad)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            real_growth(_prices_21(), bad)
+        with pytest.raises(TypeError, match="dates"):
+            real_growth(_prices_21().reset_index(drop=True), index)
+        with pytest.raises(TypeError, match="Series"):
+            real_growth(_prices_21().to_numpy(), index)
+
+
+def _rate(growth, start="2024-01-01", periods=36):
+    return _exponential(growth, start=start, periods=periods, base=80.0)
+
+
+class TestDeflatedGrowth:
+    def test_growth_in_another_currency(self):
+        # Prices every quarter, exchange rate monthly, both on the first day.
+        prices = _exponential(0.21, start="2025-01-01", periods=7, freq="3MS")
+        out = deflated_growth(prices, _rate(0.10))
+        assert isinstance(out, LogLinearGrowthResult)
+        assert out.growth == pytest.approx(0.10, abs=1e-9)
+        assert out.growth == pytest.approx(tvm.nominal_to_real(0.21, 0.10))
+        # Gold priced in the same currency rising as fast as the asset.
+        assert deflated_growth(prices, _rate(0.21)).growth == pytest.approx(
+            0.0, abs=1e-9
+        )
+
+    def test_real_growth_in_another_currency(self):
+        prices = _exponential(0.21, start="2025-01-01", periods=7, freq="3MS")
+        deflator = _rate(0.10) * _monthly_index(0.04, start="2024-01-01")
+        out = deflated_growth(prices, deflator.dropna())
+        assert out.growth == pytest.approx(1.10 / 1.04 - 1.0, abs=1e-9)
+
+    def test_each_price_uses_the_rate_of_its_own_day(self):
+        prices = pd.Series(
+            [100.0, 110.0, 125.0],
+            index=pd.to_datetime(["2025-01-10", "2025-07-03", "2026-01-20"]),
+        )
+        rate = pd.Series(
+            [2.0, 4.0, 2.2, 2.5],
+            index=pd.to_datetime(
+                ["2025-01-01", "2025-07-04", "2025-07-01", "2026-01-15"]
+            ),
+        )
+        out = deflated_growth(prices, rate)
+        expected = log_linear_growth(prices / np.array([2.0, 2.2, 2.5]))
+        assert out.growth == pytest.approx(expected.growth)
+
+    def test_stale_or_missing_rate_is_refused(self):
+        rate = pd.Series([80.0], index=pd.to_datetime(["2025-01-01"]))
+
+        def prices(last_day):
+            return pd.Series(
+                [100.0, 101.0, 102.0],
+                index=pd.to_datetime(["2025-01-02", "2025-01-05", last_day]),
+            )
+
+        ok = deflated_growth(
+            prices("2025-01-10"), rate, max_staleness_days=14, min_years=0.0
+        )
+        assert np.isfinite(ok.growth)
+        with pytest.raises(ValueError, match="max_staleness_days"):
+            deflated_growth(
+                prices("2025-01-20"), rate, max_staleness_days=14, min_years=0.0
+            )
+        before = pd.Series(
+            [1.0, 2.0, 3.0],
+            index=pd.to_datetime(["2024-12-31", "2025-01-05", "2025-01-09"]),
+        )
+        with pytest.raises(ValueError, match="deflator"):
+            deflated_growth(before, rate, min_years=0.0)
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(deflated_growth(before, rate, min_years=0.0).growth)
+
+    @given(seed=st.integers(0, 10_000), periods=st.integers(14, 40))
+    def test_identity_slopes_subtract(self, seed, periods):
+        # The least-squares slope is linear in the response: on the same
+        # dates, slope of ln(P / D) = slope of ln P - slope of ln D.
+        rng = np.random.default_rng(seed)
+        dates = pd.date_range("2024-01-01", periods=periods, freq="MS")
+        p = pd.Series(np.exp(rng.normal(4.0, 0.3, periods)), index=dates)
+        d = pd.Series(np.exp(rng.normal(1.0, 0.3, periods)), index=dates)
+        out = deflated_growth(p, d)
+        diff = log_linear_growth(p).log_growth - log_linear_growth(d).log_growth
+        assert out.log_growth == pytest.approx(diff, abs=1e-9)
+
+    def test_policies_and_structure(self):
+        prices = _prices_21()
+        rate = _rate(0.1)
+        bad = rate.copy()
+        bad.iloc[20] = 0.0
+        with pytest.raises(ValueError, match="deflator must be positive"):
+            deflated_growth(prices, bad)
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(deflated_growth(prices, bad).growth)
+        with pytest.raises(ValueError, match="duplicate"):
+            deflated_growth(prices, pd.concat([rate, rate]))
+        with pytest.raises(TypeError, match="dates"):
+            deflated_growth(prices, rate.reset_index(drop=True))
+
+
+# Efron and Morris (1977), Scientific American 236(5), p. 119: batting
+# averages of 18 major-league players after their first 45 times at bat in
+# 1970 (hits out of 45).
+BASEBALL_HITS = pd.Series(
+    [18, 17, 16, 15, 14, 14, 13, 12, 11, 11, 10, 10, 10, 10, 10, 9, 8, 7],
+    index=[
+        "Clemente", "F. Robinson", "F. Howard", "Johnstone", "Berry", "Spencer",
+        "Kessinger", "L. Alvarado", "Santo", "Swoboda", "Unser", "Williams",
+        "Scott", "Petrocelli", "E. Rodriguez", "Campaneris", "Munson", "Alvis",
+    ],
+)  # fmt: skip
+
+
+def _corpus(n=100, mean=0.08, spread=0.03, se=0.02, seed=0):
+    """Group growth rates with a real spread between groups plus noise."""
+    rng = np.random.default_rng(seed)
+    truth = rng.normal(mean, spread, n)
+    return truth + rng.normal(0.0, se, n), np.full(n, se)
+
+
+class TestEmpiricalBayesShrinkage:
+    def test_efron_morris_baseball(self):
+        # Published example: grand average .265, shrinking factor c = .212,
+        # Clemente .400 -> .294, Munson .178 -> .247 (p. 119).
+        y = BASEBALL_HITS / 45.0
+        se = np.sqrt(y.mean() * (1.0 - y.mean()) / 45.0)
+        out = empirical_bayes_shrinkage(y, se, method="james_stein")
+        assert isinstance(out, ShrinkageResult)
+        assert out.mean == pytest.approx(0.265, abs=5e-4)
+        assert 1.0 - out.shrinkage_factors["Clemente"] == pytest.approx(0.212, abs=5e-4)
+        assert out.shrunk["Clemente"] == pytest.approx(0.294, abs=5e-4)
+        assert out.shrunk["Munson"] == pytest.approx(0.247, abs=5e-4)
+        assert out.shrunk["Alvis"] == pytest.approx(0.242, abs=5e-4)
+        assert out.n_groups == 18
+
+    def test_prasad_rao_is_the_moment_estimator(self):
+        rng = np.random.default_rng(3)
+        y = rng.normal(0.05, 0.04, 60)
+        se = rng.uniform(0.005, 0.03, 60)
+        out = empirical_bayes_shrinkage(y, se, method="prasad_rao")
+        expected = y.var(ddof=1) - np.mean(se**2)
+        assert out.between_variance == pytest.approx(expected)
+
+    def test_fay_herriot_solves_its_moment_equation(self):
+        rng = np.random.default_rng(4)
+        y = rng.normal(0.05, 0.04, 40)
+        se = rng.uniform(0.005, 0.05, 40)
+        out = empirical_bayes_shrinkage(y, se)
+        assert out.method == "fay_herriot"
+        w = 1.0 / (se**2 + out.between_variance)
+        mu = np.sum(w * y) / np.sum(w)
+        assert out.mean == pytest.approx(mu)
+        assert np.sum(w * (y - mu) ** 2) == pytest.approx(y.size - 1)
+
+    @given(seed=st.integers(0, 10_000), k=st.integers(5, 60))
+    def test_identities_fay_herriot(self, seed, k):
+        rng = np.random.default_rng(seed)
+        y = rng.normal(0.0, 1.0, k)
+        se = rng.uniform(0.1, 1.0, k)
+        with iv.config_context(invalid="nan"):
+            out = empirical_bayes_shrinkage(y, se)
+        if np.isnan(out.mean):
+            return  # no spread between groups beyond sampling error
+        b = out.shrinkage_factors
+        assert np.all((b >= 0.0) & (b <= 1.0))
+        assert np.all(out.posterior_standard_errors <= se + 1e-12)
+        # The shrunk value lies between the group's own estimate and the mean.
+        lo, hi = np.minimum(y, out.mean), np.maximum(y, out.mean)
+        assert np.all((out.shrunk >= lo - 1e-12) & (out.shrunk <= hi + 1e-12))
+        # With the precision-weighted mean, the shrunk values average to it.
+        assert out.shrunk.mean() == pytest.approx(out.mean, abs=1e-9)
+
+    @given(seed=st.integers(0, 10_000), k=st.integers(5, 40))
+    def test_identity_equal_errors(self, seed, k):
+        rng = np.random.default_rng(seed)
+        y = rng.normal(0.0, 2.0, k)
+        se = 0.5
+        s = np.sum((y - y.mean()) ** 2)
+        with iv.config_context(invalid="nan"):
+            pr = empirical_bayes_shrinkage(y, se, method="prasad_rao")
+            js = empirical_bayes_shrinkage(y, se, method="james_stein")
+        if (k - 1) * se**2 < s:
+            assert pr.shrinkage_factors[0] == pytest.approx((k - 1) * se**2 / s)
+        if (k - 3) * se**2 < s:
+            assert js.shrinkage_factors[0] == pytest.approx((k - 3) * se**2 / s)
+            assert js.mean == pytest.approx(y.mean())
+
+    def test_precise_estimate_barely_moves_noisy_one_is_pulled(self):
+        y, se = _corpus()
+        y = np.append(y, [0.0862, 0.40])
+        se = np.append(se, [0.001, 0.5])
+        out = empirical_bayes_shrinkage(y, se)
+        assert out.shrinkage_factors[-2] < 0.01
+        assert abs(out.shrunk[-2] - 0.0862) < 5e-4
+        assert abs(out.shrunk[-1] - out.mean) < 0.1 * abs(0.40 - out.mean)
+
+    def test_group_without_its_own_estimate_gets_the_mean(self):
+        # "As in the market on average" is not an answer about this group:
+        # its shrinkage factor of one says so.
+        y, se = _corpus()
+        y = pd.Series(np.append(y, np.nan))
+        se = pd.Series(np.append(se, np.nan))
+        out = empirical_bayes_shrinkage(y, se)
+        assert out.shrunk.iloc[-1] == pytest.approx(out.mean)
+        assert out.shrinkage_factors.iloc[-1] == 1.0
+        assert out.posterior_standard_errors.iloc[-1] == pytest.approx(
+            np.sqrt(out.between_variance)
+        )
+        assert out.n_groups == 100
+
+    def test_shrinkage_narrows_the_interval(self):
+        y, se = _corpus()
+        out = empirical_bayes_shrinkage(y, se)
+        assert np.all(out.posterior_standard_errors < se)
+
+    def test_more_precise_estimates_are_shrunk_less(self):
+        y, _ = _corpus()
+        se = np.linspace(0.005, 0.08, y.size)
+        out = empirical_bayes_shrinkage(y, se)
+        assert np.all(np.diff(out.shrinkage_factors) > 0)
+
+    def test_overshrinkage_is_measurable(self):
+        y, se = _corpus(n=200, spread=0.04)
+        out = empirical_bayes_shrinkage(y, se)
+        assert out.retained_spread == pytest.approx(
+            np.std(out.shrunk, ddof=1) / np.std(y, ddof=1)
+        )
+        assert 0.3 < out.retained_spread < 1.0
+
+    def test_no_spread_between_groups_is_refused(self):
+        # All the observed spread is sampling error: pooling would collapse
+        # every group onto the mean, so it is not done silently.
+        y, se = _corpus(spread=0.0, se=0.02)
+        with pytest.raises(ValueError, match="between-group variance"):
+            empirical_bayes_shrinkage(y, se * 3)
+        with iv.config_context(invalid="nan"):
+            out = empirical_bayes_shrinkage(y, se * 3)
+        assert np.isnan(out.shrunk).all() and np.isnan(out.between_variance)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            empirical_bayes_shrinkage(y, se * 3)
+        pooled = empirical_bayes_shrinkage(y, se * 3, allow_complete_pooling=True)
+        assert pooled.between_variance == 0.0
+        assert_allclose(pooled.shrunk, pooled.mean)
+        assert pooled.retained_spread == pytest.approx(0.0, abs=1e-12)
+
+    def test_unusable_groups_are_skipped(self):
+        y, se = _corpus(n=60)
+        y = np.append(y, [np.nan, 0.09, 0.09])
+        se = np.append(se, [0.02, np.nan, np.inf])
+        out = empirical_bayes_shrinkage(y, se)
+        assert out.n_groups == 60
+        assert_allclose(out.shrunk[-3:], out.mean)
+
+    def test_kinds(self):
+        y, se = _corpus(n=30)
+        labels = [f"g{i}" for i in range(30)]
+        ys = pd.Series(y, index=labels)
+        ses = pd.Series(se, index=labels)[::-1]
+        out = empirical_bayes_shrinkage(ys, ses)
+        assert list(out.shrunk.index) == labels
+        assert out.shrunk.equals(empirical_bayes_shrinkage(ys, se).shrunk)
+        arr = empirical_bayes_shrinkage(y, se)
+        assert isinstance(arr.shrunk, np.ndarray)
+        assert type(arr.mean) is float and type(arr.n_groups) is int
+
+    def test_policies_and_structure(self):
+        y, se = _corpus(n=30)
+        bad = se.copy()
+        bad[0] = 0.0
+        with pytest.raises(ValueError, match="standard_errors must be positive"):
+            empirical_bayes_shrinkage(y, bad)
+        with iv.config_context(invalid="nan"):
+            out = empirical_bayes_shrinkage(y, bad)
+        assert np.isnan(out.shrunk[0]) and np.isfinite(out.shrunk[1:]).all()
+        assert out.n_groups == 29
+        with pytest.raises(ValueError, match="method"):
+            empirical_bayes_shrinkage(y, se, method="median")
+        with pytest.raises(ValueError, match="one-dimensional"):
+            empirical_bayes_shrinkage(np.ones((3, 3)), 0.1)
+        with pytest.raises(ValueError, match="at least"):
+            empirical_bayes_shrinkage([0.1, 0.2, 0.3], 0.1, method="james_stein")
+        with pytest.raises(ValueError, match="equal"):
+            empirical_bayes_shrinkage(
+                y, np.linspace(0.01, 0.02, 30), method="james_stein"
+            )

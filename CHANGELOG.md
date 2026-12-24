@@ -21,7 +21,7 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
-Current development version: `0.2.0.dev3`.
+Current development version: `0.2.0.dev4`.
 
 ### Added
 
@@ -50,6 +50,15 @@ Current development version: `0.2.0.dev3`.
   mean time; `CoxProportionalHazards` (Efron or Breslow ties, delayed entry, Grambsch–Therneau
   test, concordance); rent-cut breakeven and net gain; `listing_durations` from repeated
   observations of listings.
+- `growth.log_linear_growth`, `growth.slope_standard_error` and `growth.growth_range`:
+  log-linear price growth from dated prices with its standard error, interval and a flag when
+  growth is not distinguishable from zero; growth over windows shorter than a year is not
+  annualised (GIPS 2.A.12).
+- `growth.real_growth` (Fisher identity with inflation measured on the same window,
+  publication lag up to three months) and `growth.deflated_growth` (growth in another
+  currency or in gold, price by price).
+- `growth.empirical_bayes_shrinkage`: Fay–Herriot, Prasad–Rao and James–Stein shrinkage of
+  group estimates toward the pooled mean; reproduces Efron and Morris's baseball example.
 
 ### Changed
 

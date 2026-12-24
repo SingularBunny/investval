@@ -33,20 +33,75 @@ built from revenue growth and a target operating margin
 (:func:`revenue_growth_from_market_share`, :func:`transition_path`,
 :func:`reinvestment_from_sales_to_capital`, :func:`revenue_projection`).
 
+**Price growth from small samples (an addition to the book).** The book
+reads growth off a firm's own long earnings history. The price of a real
+asset - a flat, a parking space, a plot of land - is often observed a few
+dozen times, at irregular dates, in one currency, and has to be compared
+across assets, currencies and inflation. These functions measure that
+growth with its uncertainty and say when it is not known:
+
+* :func:`log_linear_growth` - the slope of :math:`\ln P` on time in years,
+  annualised, with its standard error and a Student's *t* interval; it
+  accepts a price Series indexed by date.
+* :func:`real_growth` - real growth by the Fisher identity
+  (:func:`investval.tvm.nominal_to_real`), with inflation measured by the
+  same regression on the same window, allowing for the publication lag of
+  a price index [3]_; :func:`deflated_growth` translates each price at the
+  exchange rate (or price level) of its own day, the exact route for
+  growth in another currency or in gold.
+* :func:`growth_range` - low, estimate and high from a growth rate and its
+  standard error, with a flag when growth is not distinguishable from
+  zero; :func:`slope_standard_error` recovers the standard error from a
+  stored :math:`R^2` and number of points. Growth over a window shorter
+  than a year is not annualised, following the GIPS standards [2]_.
+* :func:`empirical_bayes_shrinkage` - shrinks noisy group growth rates
+  toward the pooled mean in proportion to their imprecision (James-Stein,
+  Efron and Morris [4]_ [5]_; the Fay-Herriot small-area model [6]_ with
+  the moment estimator of Prasad and Rao [7]_).
+
+Growth borrowed from a neighbouring asset class (flats for parking spaces,
+say) is a *condition* of a valuation, not evidence about the asset: an
+interval measures the scatter of the data, not the fitness of the source.
+
 References
 ----------
 .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012), ch. 11,
    "Estimating growth".
+.. [2] CFA Institute, *Global Investment Performance Standards (GIPS) for
+   Firms*, 2020, provision 2.A.12 ("Returns for periods of less than one
+   year must not be annualized"),
+   https://www.gipsstandards.org/wp-content/uploads/2021/03/2020_gips_standards_firms.pdf
+.. [3] 31 CFR part 356, appendix B (the reference CPI of Treasury
+   inflation-protected securities lags the CPI by three months),
+   https://www.ecfr.gov/current/title-31/subtitle-B/chapter-II/subchapter-A/part-356
+.. [4] B. Efron and C. Morris, "Data Analysis Using Stein's Estimator and
+   its Generalizations", *Journal of the American Statistical Association*
+   70(350), 1975, pp. 311-319, https://doi.org/10.1080/01621459.1975.10479864
+.. [5] B. Efron and C. Morris, "Stein's Paradox in Statistics", *Scientific
+   American* 236(5), 1977, pp. 119-127,
+   https://efron.ckirby.su.domains/other/Article1977.pdf
+.. [6] R. E. Fay and R. A. Herriot, "Estimates of Income for Small Places:
+   An Application of James-Stein Procedures to Census Data", *Journal of
+   the American Statistical Association* 74(366), 1979, pp. 269-277,
+   https://doi.org/10.1080/01621459.1979.10482505
+.. [7] N. G. N. Prasad and J. N. K. Rao, "The Estimation of the Mean Squared
+   Error of Small-Area Estimators", *Journal of the American Statistical
+   Association* 85(409), 1990, pp. 163-171,
+   https://doi.org/10.1080/01621459.1990.10475320
 """
 
 from __future__ import annotations
 
+import math
 import numbers
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import optimize, special
 
+from ._results import Result
 from ._typing import FloatLike
 from ._validation import (
     apply_mask,
@@ -59,23 +114,34 @@ from ._validation import (
 )
 from .accounting import _sum_last_axis, return_on_capital, roe_from_roc
 from .base import BaseEstimator, check_is_fitted
+from .tvm import nominal_to_real
 
 __all__ = [
+    "GrowthRangeResult",
     "HistoricalGrowth",
+    "LogLinearGrowthResult",
     "QuarterlyEarningsModel",
+    "RealGrowthResult",
+    "ShrinkageResult",
     "compound_growth_rate",
+    "deflated_growth",
     "earnings_growth_rate",
+    "empirical_bayes_shrinkage",
     "equity_reinvestment_rate",
     "fundamental_growth_ebit",
     "fundamental_growth_eps",
     "fundamental_growth_net_income",
+    "growth_range",
+    "log_linear_growth",
     "marginal_return",
+    "real_growth",
     "reinvestment_from_sales_to_capital",
     "reinvestment_rate",
     "return_on_capital",
     "revenue_growth_from_market_share",
     "revenue_projection",
     "roe_from_roc",
+    "slope_standard_error",
     "transition_path",
     "weighted_growth_estimate",
 ]
@@ -1656,3 +1722,1208 @@ def revenue_projection(
     if index is None:
         index = pd.RangeIndex(1, n + 1, name="period")
     return pd.DataFrame(table, index=index)
+
+
+# ---------------------------------------------------------------------------
+# Price growth from small samples (an addition to the book)
+# ---------------------------------------------------------------------------
+
+#: Days per year when dates are turned into years: the Julian year of the
+#: International Astronomical Union, 365.25 days, which averages leap years.
+_DAYS_PER_YEAR = 365.25
+
+#: Shortest window, in years, over which a growth rate is annualised. The
+#: GIPS standards (2020, provision 2.A.12) forbid annualising returns for
+#: periods of less than one year: extrapolating part of a year gives a
+#: simulated figure, not a measured one.
+_GIPS_MIN_YEARS = 1.0
+
+#: Longest publication lag of a price index, in months, that
+#: :func:`real_growth` tolerates by default: the reference CPI of US Treasury
+#: inflation-protected securities is the CPI of the third preceding month
+#: (31 CFR part 356, appendix B).
+_INDEX_LAG_MONTHS = 3
+
+_SHRINKAGE_METHODS = ("fay_herriot", "prasad_rao", "james_stein")
+
+
+@dataclass(frozen=True, repr=False)
+class GrowthRangeResult(Result):
+    """Low, estimate and high of an annual growth rate.
+
+    Attributes
+    ----------
+    low : float, ndarray or pandas object
+        Lower bound of the interval, as an annually compounded rate.
+    estimate : float, ndarray or pandas object
+        The growth rate the interval is built around.
+    high : float, ndarray or pandas object
+        Upper bound of the interval.
+    spans_zero : bool, ndarray of bool or pandas object
+        True when the interval contains zero, so that growth cannot be
+        told apart from no growth; also True when the bounds are unknown
+        (``nan``), since then nothing shows that growth differs from zero.
+    confidence : float
+        Confidence level of the interval.
+    """
+
+    low: Any
+    estimate: Any
+    high: Any
+    spans_zero: Any
+    confidence: float
+
+
+@dataclass(frozen=True, repr=False)
+class LogLinearGrowthResult(Result):
+    r"""Growth measured by a regression of log price on time.
+
+    Attributes
+    ----------
+    growth : float, ndarray or pandas.Series
+        Annually compounded growth rate, :math:`e^{b} - 1`, where :math:`b`
+        is the slope of :math:`\ln P` on time in years.
+    low, high : float, ndarray or pandas.Series
+        Confidence interval of ``growth``: :math:`e^{b \mp t\,SE} - 1` with
+        Student's *t* on :math:`n - 2` degrees of freedom. Asymmetric
+        around ``growth`` and never below -1.
+    spans_zero : bool, ndarray of bool or pandas.Series
+        True when the interval contains zero or is unknown.
+    log_growth : float, ndarray or pandas.Series
+        The slope :math:`b`, a continuously compounded rate per year.
+    standard_error : float, ndarray or pandas.Series
+        Standard error of ``log_growth``.
+    r_squared : float, ndarray or pandas.Series
+        Coefficient of determination of the regression.
+    n_obs : int, ndarray of int or pandas.Series
+        Prices the regression is fitted on.
+    n_years : float, ndarray or pandas.Series
+        Length of the window, from the first to the last price, in years.
+    confidence : float
+        Confidence level of the interval.
+    """
+
+    growth: Any
+    low: Any
+    high: Any
+    spans_zero: Any
+    log_growth: Any
+    standard_error: Any
+    r_squared: Any
+    n_obs: Any
+    n_years: Any
+    confidence: float
+
+
+@dataclass(frozen=True, repr=False)
+class RealGrowthResult(Result):
+    r"""Real growth of a price by the Fisher identity, on one window.
+
+    Attributes
+    ----------
+    growth : float
+        Real annual growth, :math:`(1 + g) / (1 + \pi) - 1`.
+    low, high : float
+        The nominal confidence interval deflated by the same inflation; the
+        price index is treated as measured without error.
+    spans_zero : bool
+        True when the real interval contains zero or is unknown.
+    nominal_growth : float
+        Annual growth of the price, from :func:`log_linear_growth`.
+    inflation : float
+        Annual growth of the price index, from the same regression on the
+        same window.
+    standard_error : float
+        Standard error of the nominal log growth.
+    n_obs : int
+        Prices in the window.
+    n_years : float
+        Length of the price window in years.
+    index_start, index_end : pandas.Timestamp
+        First and last dates of the price index used: the last index value
+        on or before the first price, and the last one on or before the
+        last price (earlier than it when the index is published late).
+    confidence : float
+        Confidence level of the interval.
+    """
+
+    growth: float
+    low: float
+    high: float
+    spans_zero: bool
+    nominal_growth: float
+    inflation: float
+    standard_error: float
+    n_obs: int
+    n_years: float
+    index_start: Any
+    index_end: Any
+    confidence: float
+
+
+@dataclass(frozen=True, repr=False)
+class ShrinkageResult(Result):
+    r"""Group estimates shrunk toward the pooled mean (empirical Bayes).
+
+    Attributes
+    ----------
+    shrunk : ndarray or pandas.Series
+        Shrunk estimates, :math:`\mu + (1 - B_i)(y_i - \mu)`. A group
+        without an estimate or with an infinite standard error gets
+        :math:`\mu`.
+    shrinkage_factors : ndarray or pandas.Series
+        :math:`B_i = \sigma_i^2 / (\sigma_i^2 + \tau^2)`, the share of the
+        distance to the mean that is removed: 0 keeps the group's own
+        estimate, 1 replaces it by the mean.
+    posterior_standard_errors : ndarray or pandas.Series
+        :math:`\sqrt{\sigma_i^2 \tau^2 / (\sigma_i^2 + \tau^2)}`. It treats
+        :math:`\mu` and :math:`\tau^2` as known and so understates the
+        error when there are few groups.
+    mean : float
+        Pooled mean :math:`\mu`, weighted by :math:`1 / (\sigma_i^2 +
+        \tau^2)`.
+    between_variance : float
+        :math:`\tau^2`, the variance of the true values between groups,
+        net of sampling error.
+    n_groups : int
+        Groups with an estimate and a finite positive standard error, the
+        ones :math:`\mu` and :math:`\tau^2` are estimated from.
+    retained_spread : float
+        Standard deviation of the shrunk estimates over that of the raw
+        ones, both over the same groups. Close to zero means the groups
+        were pooled into one value and no longer differ.
+    method : str
+        Estimator of :math:`\tau^2`.
+    """
+
+    shrunk: Any
+    shrinkage_factors: Any
+    posterior_standard_errors: Any
+    mean: float
+    between_variance: float
+    n_groups: int
+    retained_spread: float
+    method: str
+
+
+def _check_confidence(confidence: Any) -> float:
+    if isinstance(confidence, bool) or not isinstance(confidence, numbers.Real):
+        raise TypeError(f"confidence must be a number; got {confidence!r}")
+    if not 0.0 < float(confidence) < 1.0:
+        raise ValueError(
+            f"confidence must lie strictly between 0 and 1; got {confidence}"
+        )
+    return float(confidence)
+
+
+def _check_nonnegative(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{name} must be a number; got {value!r}")
+    if not float(value) >= 0.0:
+        raise ValueError(f"{name} must be non-negative; got {value}")
+    return float(value)
+
+
+def _min_years_message(min_years: float) -> str:
+    return (
+        f"the window spans less than min_years={min_years:g} years; growth "
+        "over a shorter window is not annualised (GIPS 2020, provision "
+        "2.A.12); pass min_years=0 to override"
+    )
+
+
+def _spans_zero(low: Any, high: Any) -> Any:
+    if not isinstance(low, pd.Series | pd.DataFrame):
+        low = np.asarray(low, dtype=np.float64)
+        high = np.asarray(high, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        return finalize(~(low > 0.0) & ~(high < 0.0))
+
+
+def _t_quantile(confidence: float, df: Any) -> Any:
+    q = 0.5 + confidence / 2.0
+    if df is None:
+        return special.ndtri(q)
+    return special.stdtrit(df, q)
+
+
+def _log_fit(t: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """Slope, its standard error and R^2 of the OLS of ``y`` on ``t``."""
+    n = t.size
+    if n < 2:
+        return math.nan, math.nan, math.nan
+    tc = t - t.mean()
+    sxx = float(tc @ tc)
+    if sxx <= 0.0:
+        return math.nan, math.nan, math.nan
+    yc = y - y.mean()
+    slope = float(tc @ yc) / sxx
+    resid = yc - slope * tc
+    ssr = float(resid @ resid)
+    sst = float(yc @ yc)
+    r2 = 1.0 - ssr / sst if sst > 0.0 else 1.0
+    se = math.sqrt(ssr / (n - 2) / sxx) if n > 2 else math.nan
+    return slope, se, r2
+
+
+def _years_of(index: pd.DatetimeIndex) -> np.ndarray:
+    days = (index - index.min()) / pd.Timedelta(days=1)
+    return np.asarray(days, dtype=np.float64) / _DAYS_PER_YEAR
+
+
+def _date_index(index: Any) -> pd.DatetimeIndex | None:
+    if isinstance(index, pd.PeriodIndex):
+        return index.to_timestamp()
+    if isinstance(index, pd.DatetimeIndex):
+        return index
+    return None
+
+
+def _dated_series(x: Any, name: str) -> pd.Series:
+    """A float Series indexed by dates, without missing values."""
+    if not isinstance(x, pd.Series):
+        raise TypeError(
+            f"{name} must be a pandas Series indexed by dates; got {type(x).__name__}"
+        )
+    index = _date_index(x.index)
+    if index is None:
+        raise TypeError(
+            f"{name} must be indexed by dates (a DatetimeIndex or PeriodIndex); "
+            f"got {type(x.index).__name__}"
+        )
+    try:
+        values = x.to_numpy(dtype=np.float64, na_value=np.nan)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"{name} must hold numbers") from exc
+    out = pd.Series(values, index=index, name=x.name)
+    keep = out.notna().to_numpy() & ~np.asarray(index.isna())
+    out = out[keep]
+    if out.empty:
+        raise ValueError(f"{name} has no observations")
+    return out
+
+
+def log_linear_growth(
+    prices: Any,
+    times: Any = None,
+    *,
+    confidence: float = 0.95,
+    min_years: float = _GIPS_MIN_YEARS,
+) -> LogLinearGrowthResult:
+    r"""Annual price growth from a regression of log price on time.
+
+    *An addition to the book.* Chapter 11 reads compounded growth off the
+    slope of :math:`\ln E_t = a + b t` over evenly spaced years
+    (:class:`HistoricalGrowth`). Prices of real assets arrive at irregular
+    dates and in small numbers, so this function regresses on the actual
+    time in years and reports what the book leaves out: the standard error
+    of the slope, a confidence interval and whether growth can be told
+    apart from zero. The interval is built on the log scale, where growth
+    is linear, and only then turned into an annual rate; it is therefore
+    asymmetric (a price can fall by at most 100 %) and describes the
+    average growth over the observed window, not a forecast.
+
+    Parameters
+    ----------
+    prices : pandas.Series, pandas.DataFrame or array_like
+        Positive prices. A Series or DataFrame indexed by dates
+        (DatetimeIndex or PeriodIndex) needs no ``times``; a DataFrame or a
+        two-dimensional array holds one asset per column, with ``nan``
+        where an asset has no price on that date.
+    times : array_like, optional
+        Time of each observation in years (any origin), one per row of
+        ``prices``. Required for arrays; overrides the dates of a pandas
+        input. Dates are converted at 365.25 days per year.
+    confidence : float, default 0.95
+        Confidence level of the interval.
+    min_years : float, default 1.0
+        Shortest window, from the first to the last price, over which the
+        growth is annualised. The default follows the GIPS standards [2]_,
+        which forbid annualising returns for periods under a year.
+
+    Returns
+    -------
+    LogLinearGrowthResult
+        Growth, interval, log slope with its standard error, :math:`R^2`,
+        number of prices and length of the window. Python scalars for one
+        series, arrays for a two-dimensional array, Series indexed by the
+        columns for a DataFrame.
+
+    Raises
+    ------
+    TypeError
+        If ``prices`` is not indexed by dates and ``times`` is not given.
+    ValueError
+        If ``times`` does not match the prices or ``confidence`` is not in
+        (0, 1); and, with the ``invalid`` option ``"raise"``, if a price is
+        not positive, fewer than three prices remain, or the window is
+        shorter than ``min_years``.
+
+    See Also
+    --------
+    growth_range : The interval from a stored growth rate and standard error.
+    real_growth : Growth net of inflation on the same window.
+    deflated_growth : Growth in another currency, price by price.
+
+    Notes
+    -----
+    With :math:`b` the OLS slope of :math:`\ln P_i` on :math:`t_i` (years),
+
+    .. math::
+
+        SE(b) = \sqrt{\frac{\sum e_i^2 / (n - 2)}{\sum (t_i - \bar t)^2}},
+        \qquad g = e^{b} - 1, \qquad
+        [g_{low}, g_{high}] = e^{b \mp t_{n-2}\,SE(b)} - 1.
+
+    The OLS assumptions behind the interval (independent errors of equal
+    variance) rarely hold exactly for prices; repeated listings of one
+    asset, for example, are correlated, which makes the interval too
+    narrow.
+
+    References
+    ----------
+    .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 11, "Historical growth" (log-linear regression).
+    .. [2] CFA Institute, *Global Investment Performance Standards for
+       Firms*, 2020, provision 2.A.12,
+       https://www.gipsstandards.org/wp-content/uploads/2021/03/2020_gips_standards_firms.pdf
+
+    Examples
+    --------
+    Quarterly prices of an asset over two years:
+
+    >>> import pandas as pd
+    >>> from investval.growth import log_linear_growth
+    >>> prices = pd.Series(
+    ...     [100.0, 103.0, 102.0, 107.0, 109.0, 108.0, 114.0, 115.0, 118.0],
+    ...     index=pd.date_range("2023-01-01", periods=9, freq="QS"),
+    ... )
+    >>> fit = log_linear_growth(prices)
+    >>> round(fit.growth, 4), round(fit.low, 4), round(fit.high, 4)
+    (0.0849, 0.0673, 0.1029)
+    >>> fit.spans_zero
+    False
+    """
+    c = _check_confidence(confidence)
+    min_years = _check_nonnegative(min_years, "min_years")
+    values, index, columns, kind, _ = _as_panel(prices)
+    n_rows, n_series = values.shape
+    if times is None:
+        dates = _date_index(index)
+        if dates is None:
+            raise TypeError(
+                "times is required unless prices is a pandas object indexed by dates"
+            )
+        if dates.hasnans:
+            raise ValueError("the dates of prices must not be missing")
+        t = _years_of(dates)
+    else:
+        t, _ = as_1d(times, "times")
+        if t.size != n_rows:
+            raise ValueError(
+                f"times must have one value per price; got {t.size} times for "
+                f"{n_rows} prices"
+            )
+        if not np.isfinite(t).all():
+            raise ValueError("times must be finite")
+    log_growth = np.full(n_series, np.nan)
+    se = np.full(n_series, np.nan)
+    r2 = np.full(n_series, np.nan)
+    n_obs = np.zeros(n_series, dtype=np.int64)
+    span = np.zeros(n_series)
+    nonpositive = np.zeros(n_series, dtype=bool)
+    for j in range(n_series):
+        observed = ~np.isnan(values[:, j])
+        tj, yj = t[observed], values[observed, j]
+        n_obs[j] = tj.size
+        span[j] = float(np.ptp(tj)) if tj.size else 0.0
+        nonpositive[j] = bool((yj <= 0.0).any())
+        if not nonpositive[j]:
+            log_growth[j], se[j], r2[j] = _log_fit(tj, np.log(yj))
+    mask = combine_masks(
+        domain_check(nonpositive, "prices must be positive"),
+        domain_check(
+            (n_obs < 3) | (span <= 0.0),
+            "log_linear_growth needs at least three observations at two or "
+            "more distinct times",
+        ),
+        domain_check(span < min_years, _min_years_message(min_years)),
+    )
+    df = np.where(n_obs > 2, n_obs - 2, np.nan)
+    with np.errstate(invalid="ignore", over="ignore"):
+        half = _t_quantile(c, df) * se
+        fields = [
+            apply_mask(x, mask)
+            for x in (
+                np.expm1(log_growth),
+                np.expm1(log_growth - half),
+                np.expm1(log_growth + half),
+                log_growth,
+                se,
+                r2,
+            )
+        ]
+    growth, low, high, log_growth, se, r2 = fields
+    spans = np.asarray(_spans_zero(low, high), dtype=bool)
+
+    def wrap(arr: np.ndarray) -> Any:
+        if kind == "frame":
+            return pd.Series(arr, index=columns)
+        if kind == "array2d":
+            return arr
+        return arr[0].item()
+
+    return LogLinearGrowthResult(
+        growth=wrap(growth),
+        low=wrap(low),
+        high=wrap(high),
+        spans_zero=wrap(spans),
+        log_growth=wrap(log_growth),
+        standard_error=wrap(se),
+        r_squared=wrap(r2),
+        n_obs=wrap(n_obs),
+        n_years=wrap(span),
+        confidence=c,
+    )
+
+
+def slope_standard_error(
+    slope: FloatLike, r_squared: FloatLike, n_obs: FloatLike
+) -> Any:
+    r"""Standard error of a simple-regression slope from its :math:`R^2`.
+
+    *An addition to the book.* When only the growth rate, the :math:`R^2`
+    and the number of points of a log-linear regression were stored, the
+    standard error of the slope still follows exactly: in a regression on a
+    single variable the *t* statistic of the slope satisfies
+    :math:`t^2 = R^2 (n - 2) / (1 - R^2)`.
+
+    Parameters
+    ----------
+    slope : float, array_like or pandas object
+        Slope of the regression; for growth, the log slope
+        :math:`\ln(1 + g)`.
+    r_squared : float, array_like or pandas object
+        Coefficient of determination, in (0, 1].
+    n_obs : float, array_like or pandas object
+        Number of observations; at least 3.
+
+    Returns
+    -------
+    float, ndarray or pandas object
+        :math:`|b| \sqrt{(1 - R^2) / (R^2 (n - 2))}`.
+
+    Raises
+    ------
+    ValueError
+        If ``r_squared`` is outside (0, 1], ``n_obs`` is below 3, or the
+        slope is zero (then :math:`R^2 = 0` and the error is not
+        identified), and the ``invalid`` option is ``"raise"``.
+
+    See Also
+    --------
+    growth_range : Turns the standard error into an interval.
+
+    Notes
+    -----
+    From :math:`R^2 = t^2 / (t^2 + n - 2)` and :math:`t = b / SE(b)`.
+
+    References
+    ----------
+    .. [1] W. H. Greene, *Econometric Analysis*, 8th ed. (Pearson, 2018),
+       ch. 5, the relation between the *t* ratio of a single coefficient and
+       :math:`R^2`.
+
+    Examples
+    --------
+    Growth of 9 % a year fitted on 40 points with :math:`R^2 = 0.30`:
+
+    >>> import math
+    >>> from investval.growth import slope_standard_error
+    >>> round(slope_standard_error(math.log1p(0.09), 0.30, 40), 4)
+    0.0214
+    """
+    b, r2, n = prepare(slope, r_squared, n_obs, names=("slope", "r_squared", "n_obs"))
+    mask = combine_masks(
+        domain_check((r2 <= 0.0) | (r2 > 1.0), "r_squared must lie in (0, 1]"),
+        domain_check(n < 3.0, "n_obs must be at least 3"),
+        domain_check(
+            b == 0.0,
+            "slope must be non-zero: the standard error cannot be recovered "
+            "from R^2 when the slope is zero",
+        ),
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = np.abs(b) * np.sqrt((1.0 - r2) / (r2 * (n - 2.0)))
+    return finalize(apply_mask(result, mask))
+
+
+def growth_range(
+    growth: FloatLike,
+    standard_error: FloatLike,
+    *,
+    df: FloatLike | None = None,
+    confidence: float = 0.95,
+    n_years: FloatLike | None = None,
+    min_years: float = _GIPS_MIN_YEARS,
+) -> GrowthRangeResult:
+    r"""Low, estimate and high of a growth rate, and whether it differs from zero.
+
+    *An addition to the book.* A single growth figure estimated from a few
+    dozen prices hides how little is known. This function turns a growth
+    rate and the standard error of its log, as produced by
+    :func:`log_linear_growth`, :func:`slope_standard_error` or
+    :func:`empirical_bayes_shrinkage`, into an interval on the log scale
+    and flags the case that matters in practice: growth that cannot be told
+    apart from zero. A valuation that relies on such growth relies on an
+    assumption, not on a measurement.
+
+    Parameters
+    ----------
+    growth : float, array_like or pandas object
+        Annually compounded growth rate, above -1.
+    standard_error : float, array_like or pandas object
+        Standard error of :math:`\ln(1 + g)`, non-negative.
+    df : float, array_like or pandas object, optional
+        Degrees of freedom of Student's *t* (:math:`n - 2` for a
+        regression on time); the normal quantile when omitted.
+    confidence : float, default 0.95
+        Confidence level.
+    n_years : float, array_like or pandas object, optional
+        Length of the window the growth was measured on; with
+        ``min_years`` refuses to annualise growth from a short window.
+    min_years : float, default 1.0
+        Shortest window over which growth is annualised (GIPS 2020,
+        provision 2.A.12 [1]_). Used only with ``n_years``.
+
+    Returns
+    -------
+    GrowthRangeResult
+        ``low``, ``estimate``, ``high`` and ``spans_zero``, broadcast to a
+        common shape.
+
+    Raises
+    ------
+    ValueError
+        If ``confidence`` is not in (0, 1); and, with the ``invalid`` option
+        ``"raise"``, if ``growth`` is not above -1, ``standard_error`` is
+        negative, ``df`` is below 1 or ``n_years`` is below ``min_years``.
+
+    See Also
+    --------
+    log_linear_growth : Measures growth and its standard error.
+    slope_standard_error : The standard error from a stored R^2.
+
+    Notes
+    -----
+    .. math::
+
+        [g_{low}, g_{high}] = e^{\ln(1 + g) \mp q \cdot SE} - 1,
+
+    with :math:`q` the two-sided quantile of Student's *t* with ``df``
+    degrees of freedom, or of the normal distribution.
+
+    The interval measures the scatter of the data. When the price series
+    is borrowed from another kind of asset (flats standing in for parking
+    spaces, say), no interval width corrects that: the borrowed growth is
+    a condition of the valuation and should be reported as one.
+
+    References
+    ----------
+    .. [1] CFA Institute, *Global Investment Performance Standards for
+       Firms*, 2020, provision 2.A.12,
+       https://www.gipsstandards.org/wp-content/uploads/2021/03/2020_gips_standards_firms.pdf
+
+    Examples
+    --------
+    Growth of 3 % a year whose log has a standard error of 0.02, from a
+    regression on 40 prices:
+
+    >>> from investval.growth import growth_range
+    >>> out = growth_range(0.03, 0.02, df=38)
+    >>> round(out.low, 4), out.estimate, round(out.high, 4)
+    (-0.0109, 0.03, 0.0726)
+    >>> out.spans_zero
+    True
+    """
+    c = _check_confidence(confidence)
+    min_years = _check_nonnegative(min_years, "min_years")
+    g, se, dof, years = prepare(
+        growth,
+        standard_error,
+        df,
+        n_years,
+        names=("growth", "standard_error", "df", "n_years"),
+    )
+    masks = [
+        domain_check(g <= -1.0, "growth must be above -1"),
+        domain_check(se < 0.0, "standard_error must be non-negative"),
+    ]
+    if dof is not None:
+        masks.append(domain_check(dof < 1.0, "df must be at least 1"))
+    if years is not None:
+        masks.append(domain_check(years < min_years, _min_years_message(min_years)))
+    mask = combine_masks(*masks)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        b = np.log1p(g)
+        half = _t_quantile(c, dof) * se
+        low = np.expm1(b - half)
+        high = np.expm1(b + half)
+        estimate = g + 0.0 * low
+    low, estimate, high = (apply_mask(x, mask) for x in (low, estimate, high))
+    return GrowthRangeResult(
+        low=finalize(low),
+        estimate=finalize(estimate),
+        high=finalize(high),
+        spans_zero=_spans_zero(low, high),
+        confidence=c,
+    )
+
+
+def _nan_growth(n_obs: int, n_years: float, confidence: float) -> LogLinearGrowthResult:
+    nan = math.nan
+    return LogLinearGrowthResult(
+        growth=nan,
+        low=nan,
+        high=nan,
+        spans_zero=True,
+        log_growth=nan,
+        standard_error=nan,
+        r_squared=nan,
+        n_obs=n_obs,
+        n_years=n_years,
+        confidence=confidence,
+    )
+
+
+def deflated_growth(
+    prices: pd.Series,
+    deflator: pd.Series,
+    *,
+    confidence: float = 0.95,
+    min_years: float = _GIPS_MIN_YEARS,
+    max_staleness_days: float | None = None,
+) -> LogLinearGrowthResult:
+    r"""Growth of prices divided, date by date, by a deflator.
+
+    *An addition to the book.* Each price is divided by the value of the
+    deflator in force on its own date (the last value on or before it) and
+    the log-linear growth of the ratio is measured with
+    :func:`log_linear_growth`. With an exchange rate (units of the price
+    currency per unit of another currency) as the deflator this is the
+    growth in the other currency; with the price of gold, the growth in
+    gold; with an exchange rate times a foreign price index, real growth in
+    the foreign currency.
+
+    Translating price by price is exact; translating the growth rate
+    instead, by dividing :math:`1 + g` by one plus the change of the rate
+    over the window, is not, because an exchange rate moves a lot between
+    the dates at which an asset happens to be priced.
+
+    Parameters
+    ----------
+    prices : pandas.Series
+        Positive prices indexed by date (DatetimeIndex or PeriodIndex).
+    deflator : pandas.Series
+        Positive exchange rate or price level indexed by date, with unique
+        dates.
+    confidence : float, default 0.95
+        Confidence level of the interval.
+    min_years : float, default 1.0
+        Shortest window over which growth is annualised (GIPS 2020,
+        provision 2.A.12).
+    max_staleness_days : float, optional
+        Oldest deflator value, in days before a price date, that may be
+        used for it. ``None`` accepts any earlier value.
+
+    Returns
+    -------
+    LogLinearGrowthResult
+        The log-linear growth of the deflated prices.
+
+    Raises
+    ------
+    TypeError
+        If an input is not a Series indexed by dates.
+    ValueError
+        If ``deflator`` has duplicate dates; and, with the ``invalid``
+        option ``"raise"``, if a deflator value is not positive, a price
+        has no deflator value on or before its date (within
+        ``max_staleness_days``), or :func:`log_linear_growth` refuses.
+
+    See Also
+    --------
+    real_growth : Real growth with the price index on the same window.
+    investval.tvm.nominal_to_real : The Fisher identity.
+
+    Notes
+    -----
+    The OLS slope is linear in the response, so on common dates
+    :math:`b[\ln(P / D)] = b[\ln P] - b[\ln D]`: the deflated growth equals
+    the Fisher combination :math:`(1 + g_P) / (1 + g_D) - 1` of the two
+    growth rates *measured on the price dates*.
+
+    References
+    ----------
+    .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 7, "Riskless rates and risk premiums" (real versus nominal and
+       currency consistency).
+
+    Examples
+    --------
+    An asset priced in one currency rose 21 % a year while that currency
+    weakened by 10 % a year against another; in the other currency the
+    asset rose 10 % a year:
+
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from investval.growth import deflated_growth
+    >>> dates = pd.date_range("2024-01-01", periods=9, freq="QS")
+    >>> years = np.asarray((dates - dates[0]).days) / 365.25
+    >>> prices = pd.Series(100 * 1.21**years, index=dates)
+    >>> rate = pd.Series(80 * 1.10**years, index=dates)
+    >>> round(deflated_growth(prices, rate).growth, 4)
+    0.1
+    """
+    c = _check_confidence(confidence)
+    min_years = _check_nonnegative(min_years, "min_years")
+    if max_staleness_days is not None:
+        max_staleness_days = _check_nonnegative(
+            max_staleness_days, "max_staleness_days"
+        )
+    p = _dated_series(prices, "prices")
+    d = _dated_series(deflator, "deflator").sort_index()
+    if d.index.has_duplicates:
+        raise ValueError("deflator has duplicate dates")
+    position = d.index.searchsorted(p.index, side="right") - 1
+    found = position >= 0
+    age = np.full(p.size, np.inf)
+    price_dates = p.index.to_numpy(dtype="datetime64[ns]")
+    deflator_dates = d.index.to_numpy(dtype="datetime64[ns]")
+    age[found] = (
+        price_dates[found] - deflator_dates[position[found]]
+    ) / np.timedelta64(1, "D")
+    limit = np.inf if max_staleness_days is None else max_staleness_days
+    if max_staleness_days is None:
+        stale_message = "deflator must have a value on or before every price date"
+    else:
+        stale_message = (
+            "deflator must have a value on or before every price date, at most "
+            f"max_staleness_days={max_staleness_days:g} days old"
+        )
+    mask = combine_masks(
+        domain_check(bool((d <= 0.0).any()), "deflator must be positive"),
+        domain_check(bool((~found | (age > limit)).any()), stale_message),
+    )
+    if mask is not None:
+        span = float(np.ptp(_years_of(pd.DatetimeIndex(p.index))))
+        return _nan_growth(p.size, span, c)
+    matched = d.to_numpy()[position]
+    ratio = pd.Series(p.to_numpy() / matched, index=p.index)
+    return log_linear_growth(ratio, confidence=c, min_years=min_years)
+
+
+def real_growth(
+    prices: pd.Series,
+    price_index: pd.Series,
+    *,
+    confidence: float = 0.95,
+    min_years: float = _GIPS_MIN_YEARS,
+    max_lag_months: int = _INDEX_LAG_MONTHS,
+) -> RealGrowthResult:
+    r"""Real growth of a price: nominal growth deflated by inflation on one window.
+
+    *An addition to the book.* Nominal growth comes from
+    :func:`log_linear_growth`; inflation is the growth of the price index
+    measured **the same way on the same window**, and the two are combined
+    by the Fisher identity (:func:`investval.tvm.nominal_to_real`).
+    Measuring inflation differently (from the end points of the index, or
+    over a window that ends today rather than at the last price) mixes two
+    periods and two estimators.
+
+    The window runs from the first to the last price. The index enters from
+    its last value on or before the first price; since a price index is
+    published with a delay, it may end up to ``max_lag_months`` before the
+    last price, and inflation is then measured over the part of the window
+    it covers. A longer lag is refused rather than extrapolated.
+
+    Monthly index values are taken at their own dates, not at the dates of
+    the prices. A price index moves smoothly, so this costs little; an
+    exchange rate does not, and growth in another currency goes through
+    :func:`deflated_growth` instead.
+
+    Parameters
+    ----------
+    prices : pandas.Series
+        Positive prices indexed by date (DatetimeIndex or PeriodIndex).
+    price_index : pandas.Series
+        Positive level of a consumer price index (or another deflator)
+        indexed by date, with unique dates. A monthly index may be dated at
+        the start of its month.
+    confidence : float, default 0.95
+        Confidence level of the interval.
+    min_years : float, default 1.0
+        Shortest price window over which growth is annualised (GIPS 2020,
+        provision 2.A.12).
+    max_lag_months : int, default 3
+        Longest gap, in calendar months, between the last price and the
+        last index value used. The default is the three-month lag of the
+        reference CPI of US Treasury inflation-protected securities [1]_.
+
+    Returns
+    -------
+    RealGrowthResult
+        Real growth and its interval, with nominal growth, inflation and
+        the index dates used.
+
+    Raises
+    ------
+    TypeError
+        If an input is not a Series indexed by dates.
+    ValueError
+        If ``price_index`` has duplicate dates or ``max_lag_months`` is not a
+        non-negative integer; and, with the ``invalid`` option ``"raise"``,
+        if an index value is not positive, the index starts after the
+        first price, ends more than ``max_lag_months`` before the last
+        price or has fewer than two values in the window, or
+        :func:`log_linear_growth` refuses.
+
+    See Also
+    --------
+    deflated_growth : Deflates price by price; exact for exchange rates.
+    investval.tvm.nominal_to_real : The Fisher identity.
+
+    Notes
+    -----
+    .. math::
+
+        g_{real} = \frac{1 + g}{1 + \pi} - 1,
+
+    with :math:`g` and :math:`\pi` the log-linear growth of the price and
+    of the index. The interval deflates the nominal interval by
+    :math:`\pi`, treating the index as measured without error.
+
+    References
+    ----------
+    .. [1] 31 CFR part 356, appendix B,
+       https://www.ecfr.gov/current/title-31/subtitle-B/chapter-II/subchapter-A/part-356
+    .. [2] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 7, "Riskless rates and risk premiums" (real versus nominal
+       rates).
+
+    Examples
+    --------
+    Prices rising 21 % a year and a consumer price index rising 10 % a year
+    give real growth of 10 %, since 1.21 / 1.10 = 1.10:
+
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from investval.growth import real_growth
+    >>> def series(start, periods, freq, growth):
+    ...     dates = pd.date_range(start, periods=periods, freq=freq)
+    ...     years = np.asarray((dates - dates[0]).days) / 365.25
+    ...     return pd.Series(100 * (1 + growth) ** years, index=dates)
+    >>> prices = series("2024-01-01", 9, "QS", 0.21)
+    >>> cpi = series("2023-06-01", 36, "MS", 0.10)
+    >>> out = real_growth(prices, cpi)
+    >>> round(out.nominal_growth, 4), round(out.inflation, 4), round(out.growth, 4)
+    (0.21, 0.1, 0.1)
+    """
+    c = _check_confidence(confidence)
+    if (
+        isinstance(max_lag_months, bool)
+        or not isinstance(max_lag_months, numbers.Integral)
+        or max_lag_months < 0
+    ):
+        raise ValueError(
+            f"max_lag_months must be a non-negative integer; got {max_lag_months!r}"
+        )
+    p = _dated_series(prices, "prices")
+    index = _dated_series(price_index, "price_index").sort_index()
+    if index.index.has_duplicates:
+        raise ValueError("price_index has duplicate dates")
+    nominal = log_linear_growth(p, confidence=c, min_years=min_years)
+    start, end = p.index.min(), p.index.max()
+    before = index.index[index.index <= start]
+    index_start = before.max() if before.size else pd.NaT
+    window = index[(index.index >= index_start) & (index.index <= end)]
+    index_end = window.index.max() if window.size else pd.NaT
+    lagging = bool(before.size) and not (
+        window.size and index_end >= end - pd.DateOffset(months=int(max_lag_months))
+    )
+    mask = combine_masks(
+        domain_check(bool((index <= 0.0).any()), "price_index must be positive"),
+        domain_check(
+            not before.size,
+            "price_index starts after the first price; it needs a value on or "
+            "before the start of the window",
+        ),
+        domain_check(
+            lagging,
+            f"price_index ends more than max_lag_months={max_lag_months} months "
+            "before the last price",
+        ),
+        domain_check(
+            bool(before.size) and not lagging and window.size < 2,
+            "price_index needs at least two values in the window",
+        ),
+    )
+    inflation = math.nan
+    if mask is None:
+        slope, _, _ = _log_fit(_years_of(window.index), np.log(window.to_numpy()))
+        inflation = math.expm1(slope)
+    growth = nominal_to_real(nominal.growth, inflation)
+    low = nominal_to_real(nominal.low, inflation)
+    high = nominal_to_real(nominal.high, inflation)
+    return RealGrowthResult(
+        growth=growth,
+        low=low,
+        high=high,
+        spans_zero=_spans_zero(low, high),
+        nominal_growth=nominal.growth,
+        inflation=inflation,
+        standard_error=nominal.standard_error,
+        n_obs=nominal.n_obs,
+        n_years=nominal.n_years,
+        index_start=index_start,
+        index_end=index_end,
+        confidence=c,
+    )
+
+
+def _fay_herriot_variance(y: np.ndarray, v: np.ndarray) -> float:
+    """Root of the Fay-Herriot moment equation; 0 when it has none above 0."""
+    k = y.size
+
+    def excess(tau2: float) -> float:
+        w = 1.0 / (v + tau2)
+        mu = float(w @ y) / float(w.sum())
+        return float(w @ (y - mu) ** 2) - (k - 1)
+
+    if excess(0.0) <= 0.0:
+        return 0.0
+    upper = max(float(y.var(ddof=1)), float(v.max()), np.finfo(float).tiny)
+    while excess(upper) > 0.0:
+        upper *= 2.0
+    return float(optimize.brentq(excess, 0.0, upper, xtol=1e-300, rtol=1e-13))
+
+
+def empirical_bayes_shrinkage(
+    estimates: Any,
+    standard_errors: Any,
+    *,
+    method: str = "fay_herriot",
+    allow_complete_pooling: bool = False,
+) -> ShrinkageResult:
+    r"""Shrink noisy group estimates toward their pooled mean (empirical Bayes).
+
+    *An addition to the book.* A growth rate measured on a handful of
+    prices is mostly noise; averaging it with the rates of similar groups
+    (assets in a district, a building, a class) gives a better estimate of
+    every group at once - Stein's paradox [1]_ [2]_. Each estimate
+    :math:`y_i`, with sampling variance :math:`\sigma_i^2`, is pulled toward
+    the pooled mean :math:`\mu` by the share
+
+    .. math::
+
+        B_i = \frac{\sigma_i^2}{\sigma_i^2 + \tau^2}, \qquad
+        \hat\theta_i = \mu + (1 - B_i)(y_i - \mu),
+
+    where :math:`\tau^2` is the variance of the true values *between* the
+    groups, estimated from the data. Precise estimates barely move, noisy
+    ones move most of the way, and as a group's own data grow the weight
+    flows back to its own estimate. This is the Fay-Herriot area-level
+    model of small-area estimation [3]_.
+
+    Parameters
+    ----------
+    estimates : array_like or pandas.Series
+        One estimate per group, for growth the log growth
+        :math:`\ln(1 + g)` (``LogLinearGrowthResult.log_growth``). A
+        missing value (``nan``) marks a group with no estimate of its own.
+    standard_errors : float, array_like or pandas.Series
+        Standard error of each estimate (a scalar for all). A Series is
+        matched to ``estimates`` by label. ``nan`` or ``inf`` means no
+        information about the group.
+    method : {"fay_herriot", "prasad_rao", "james_stein"}, default "fay_herriot"
+        Estimator of :math:`\tau^2`: the iterative moment estimator of Fay
+        and Herriot [3]_; the closed-form moment estimator of Prasad and
+        Rao [4]_, :math:`\hat\tau^2 = s_y^2 - \overline{\sigma^2}`; or the
+        James-Stein rule for equal standard errors [1]_,
+        :math:`\hat B = (k - 3)\sigma^2 / \sum (y_i - \bar y)^2`.
+    allow_complete_pooling : bool, default False
+        What to do when the estimate of :math:`\tau^2` is not positive, so
+        that all the observed spread is explained by sampling error. By
+        default this is a domain violation (the ``invalid`` option
+        applies): pooling every group to one value would erase the
+        differences between groups without saying so. ``True`` sets
+        :math:`\tau^2 = 0` (the positive-part rule) and pools.
+
+    Returns
+    -------
+    ShrinkageResult
+        Shrunk estimates, shrinkage factors and posterior standard errors
+        (same kind as ``estimates``), the pooled mean, the between-group
+        variance, the number of groups used and the share of the spread
+        that survived.
+
+    Raises
+    ------
+    TypeError
+        If the inputs are not numeric.
+    ValueError
+        If ``estimates`` is not one-dimensional, the shapes do not match,
+        ``method`` is unknown, fewer than 2 groups (4 for
+        ``"james_stein"``) have an estimate and a finite standard error,
+        or ``"james_stein"`` gets unequal standard errors; and, with the
+        ``invalid`` option ``"raise"``, if a standard error is not positive
+        or (unless ``allow_complete_pooling``) the between-group variance
+        estimate is not positive.
+
+    See Also
+    --------
+    log_linear_growth : Log growth and its standard error for each group.
+    growth_range : Interval from the shrunk estimate and posterior error.
+
+    Notes
+    -----
+    The pooled mean weights the groups by :math:`1/(\sigma_i^2 + \tau^2)`,
+    which makes the shrunk estimates average to :math:`\mu`. With equal
+    standard errors it is the plain mean, the Prasad-Rao factor is
+    :math:`(k - 1)\sigma^2 / S` and the James-Stein factor
+    :math:`(k - 3)\sigma^2 / S`, with :math:`S = \sum (y_i - \bar y)^2`.
+
+    Shrinkage does not turn ignorance into knowledge: a group without data
+    gets the pooled mean, "as in the market on average", and its factor of
+    one says so. ``retained_spread`` measures over-shrinkage, the known
+    risk of the method: when it is near zero the groups no longer differ.
+    The posterior standard errors ignore the uncertainty of :math:`\mu` and
+    :math:`\tau^2`; Prasad and Rao [4]_ give the second-order correction.
+
+    References
+    ----------
+    .. [1] B. Efron and C. Morris, "Data Analysis Using Stein's Estimator
+       and its Generalizations", *Journal of the American Statistical
+       Association* 70(350), 1975, pp. 311-319,
+       https://doi.org/10.1080/01621459.1975.10479864
+    .. [2] B. Efron and C. Morris, "Stein's Paradox in Statistics",
+       *Scientific American* 236(5), 1977, pp. 119-127,
+       https://efron.ckirby.su.domains/other/Article1977.pdf
+    .. [3] R. E. Fay and R. A. Herriot, "Estimates of Income for Small
+       Places: An Application of James-Stein Procedures to Census Data",
+       *Journal of the American Statistical Association* 74(366), 1979,
+       pp. 269-277, https://doi.org/10.1080/01621459.1979.10482505
+    .. [4] N. G. N. Prasad and J. N. K. Rao, "The Estimation of the Mean
+       Squared Error of Small-Area Estimators", *Journal of the American
+       Statistical Association* 85(409), 1990, pp. 163-171,
+       https://doi.org/10.1080/01621459.1990.10475320
+
+    Examples
+    --------
+    Efron and Morris's batting averages of 18 players after 45 times at
+    bat [2]_: the grand average is .265 and each average keeps 21.2 % of
+    its distance from it, so Roberto Clemente's .400 becomes .294:
+
+    >>> import numpy as np
+    >>> from investval.growth import empirical_bayes_shrinkage
+    >>> hits = np.array(
+    ...     [18, 17, 16, 15, 14, 14, 13, 12, 11, 11, 10, 10, 10, 10, 10, 9, 8, 7]
+    ... )
+    >>> y = hits / 45
+    >>> se = np.sqrt(y.mean() * (1 - y.mean()) / 45)
+    >>> out = empirical_bayes_shrinkage(y, se, method="james_stein")
+    >>> round(out.mean, 3), round(1 - float(out.shrinkage_factors[0]), 3)
+    (0.265, 0.212)
+    >>> out.shrunk[[0, -2]].round(3)  # Clemente, Munson
+    array([0.294, 0.247])
+    """
+    check_option(method, "method", _SHRINKAGE_METHODS)
+    if isinstance(estimates, pd.DataFrame):
+        raise ValueError("estimates must be one-dimensional; got a DataFrame")
+    labels = estimates.index if isinstance(estimates, pd.Series) else None
+    name = estimates.name if isinstance(estimates, pd.Series) else None
+    if labels is not None and isinstance(standard_errors, pd.Series):
+        standard_errors = standard_errors.reindex(labels)
+    try:
+        y = np.asarray(estimates, dtype=np.float64)
+        s = np.asarray(standard_errors, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise TypeError("estimates and standard_errors must hold numbers") from exc
+    if y.ndim != 1:
+        raise ValueError(f"estimates must be one-dimensional; got shape {y.shape}")
+    try:
+        s = np.broadcast_to(s, y.shape)
+    except ValueError as exc:
+        raise ValueError(
+            "standard_errors must be a scalar or have one value per estimate"
+        ) from exc
+    finite = np.isfinite(y) & np.isfinite(s)
+    nonpositive = finite & (s <= 0.0)
+    se_mask = domain_check(nonpositive, "standard_errors must be positive")
+    informative = finite & ~nonpositive
+    k = int(informative.sum())
+    minimum = 4 if method == "james_stein" else 2
+    if k < minimum:
+        raise ValueError(
+            f"method={method!r} needs at least {minimum} groups with an estimate "
+            f"and a finite standard error; got {k}"
+        )
+    yi = y[informative]
+    vi = s[informative] ** 2
+    if method == "james_stein":
+        if not np.allclose(vi, vi[0], rtol=1e-9, atol=0.0):
+            raise ValueError(
+                "method='james_stein' needs equal standard errors; use "
+                "'fay_herriot' or 'prasad_rao' for unequal ones"
+            )
+        tau2 = float(np.sum((yi - yi.mean()) ** 2)) / (k - 3) - float(vi.mean())
+    elif method == "prasad_rao":
+        tau2 = float(yi.var(ddof=1)) - float(vi.mean())
+    else:
+        tau2 = _fay_herriot_variance(yi, vi)
+    pooling_mask = None
+    if not tau2 > 0.0:
+        if not allow_complete_pooling:
+            pooling_mask = domain_check(
+                True,
+                "the between-group variance estimate is not positive: the "
+                "observed spread is explained by sampling error, and shrinkage "
+                "would pool every group into one value; pass "
+                "allow_complete_pooling=True to do so",
+            )
+        tau2 = 0.0
+    w = 1.0 / (vi + tau2)
+    mu = float(w @ yi) / float(w.sum())
+    factors = np.ones_like(y)
+    shrunk = np.full_like(y, mu)
+    posterior = np.full_like(y, math.sqrt(tau2))
+    factors[informative] = vi / (vi + tau2)
+    shrunk[informative] = mu + (1.0 - factors[informative]) * (yi - mu)
+    posterior[informative] = np.sqrt(vi * tau2 / (vi + tau2))
+    spread = float(np.std(yi, ddof=1))
+    retained = (
+        float(np.std(shrunk[informative], ddof=1)) / spread if spread else math.nan
+    )
+    if se_mask is not None:
+        for arr in (factors, shrunk, posterior):
+            arr[nonpositive] = np.nan
+    if pooling_mask is not None:
+        for arr in (factors, shrunk, posterior):
+            arr[:] = np.nan
+        mu = tau2 = retained = math.nan
+
+    def wrap(arr: np.ndarray) -> Any:
+        if labels is not None:
+            return pd.Series(arr, index=labels, name=name)
+        return arr
+
+    return ShrinkageResult(
+        shrunk=wrap(shrunk),
+        shrinkage_factors=wrap(factors),
+        posterior_standard_errors=wrap(posterior),
+        mean=mu,
+        between_variance=tau2,
+        n_groups=k,
+        retained_spread=retained,
+        method=method,
+    )

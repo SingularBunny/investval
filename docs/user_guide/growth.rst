@@ -356,3 +356,235 @@ Differences from the printed book
   0.132 / 0.067 is 197 %.
 
 See the book, ch. 11, for the full discussion.
+
+Price growth from small samples (an addition to the book)
+=========================================================
+
+The book estimates growth from a firm's own long earnings history. The price
+of a real asset, such as a flat, a parking space or a plot of land, is often
+observed only a few dozen times, at irregular dates, in one currency. To use
+that growth in a valuation you need to know how uncertain it is, what it is
+in real terms or in another currency, and what to do when an asset has
+almost no price history of its own. This section is an addition to the
+book. Its methods come from regression statistics, the Fisher identity, the
+GIPS performance standards and empirical Bayes small-area estimation
+(Efron and Morris, Fay and Herriot); the sources are cited below and in
+:mod:`investval.growth`.
+
+Growth with its uncertainty
+---------------------------
+
+:func:`~investval.growth.log_linear_growth` fits the book's log-linear
+regression, :math:`\ln P = a + bt`, on the actual time in years. It returns
+the annual growth :math:`e^{b} - 1`, the standard error of :math:`b` and a
+Student's *t* interval. Pass a price Series indexed by date:
+
+.. code-block:: python
+
+   >>> import pandas as pd
+   >>> from investval.growth import log_linear_growth
+   >>> prices = pd.Series(
+   ...     [100.0, 103.0, 102.0, 107.0, 109.0, 108.0, 114.0, 115.0, 118.0],
+   ...     index=pd.date_range("2023-01-01", periods=9, freq="QS"),
+   ... )
+   >>> fit = log_linear_growth(prices)
+   >>> round(fit.growth, 4), round(fit.low, 4), round(fit.high, 4)
+   (0.0849, 0.0673, 0.1029)
+   >>> fit.n_obs, round(fit.n_years, 2), fit.spans_zero
+   (9, 2.0, False)
+
+The interval is computed on the log scale and only then turned into an
+annual rate. It is therefore asymmetric: a price can fall by at most 100 %,
+but it can rise without limit. The interval describes average growth over
+the window you observed. It is not a forecast: a narrow interval means the
+past is described with confidence, not that the future is predictable.
+
+A DataFrame holds one asset per column, with ``nan`` where an asset has no
+price on a date; each column gets its own fit, and the result fields become
+Series indexed by the columns.
+
+Two refusals are deliberate. Growth over a window shorter than a year is not
+annualised, following the GIPS standards (2020, provision 2.A.12): a month
+of data scaled up to a year is a simulation, not a measurement. Pass
+``min_years=0`` to override. With fewer than three prices there is no
+standard error. Both cases go through the ``invalid`` policy: raise by
+default, or return ``nan`` with ``iv.config_context(invalid="nan")``.
+
+Low, estimate, high
+-------------------
+
+If only the growth rate, the :math:`R^2` and the number of points of a
+regression were stored, :func:`~investval.growth.slope_standard_error`
+recovers the standard error exactly. In a regression on one variable,
+:math:`t^2 = R^2 (n - 2) / (1 - R^2)`.
+:func:`~investval.growth.growth_range` turns a growth rate and its standard
+error into the interval. ``spans_zero`` flags the question that matters in
+practice: can you say that the asset is getting dearer at all?
+
+.. code-block:: python
+
+   >>> import math
+   >>> from investval.growth import growth_range, slope_standard_error
+   >>> se = slope_standard_error(math.log1p(0.09), 0.30, 40)
+   >>> out = growth_range(0.09, se, df=38, n_years=3.0)
+   >>> round(out.low, 4), out.estimate, round(out.high, 4), out.spans_zero
+   (0.0439, 0.09, 0.1382, False)
+
+When ``spans_zero`` is true, any calculation that relies on the growth rests
+on an assumption, not on a measurement. Treat it as a scenario.
+
+The interval measures how widely the data scatter. It does not measure
+whether the source is fit for the purpose. When an asset has no price
+series of its own and its growth is borrowed from a neighbouring class
+(flats nearby standing in for parking spaces, say), no interval width
+fixes that. Borrowed growth is a *condition* of the valuation, not evidence
+about the asset; report it as one and carry that label next to the number.
+
+Real growth and growth in another currency
+------------------------------------------
+
+Real growth follows from the Fisher identity
+:math:`(1 + g) / (1 + \pi) - 1` (:func:`investval.tvm.nominal_to_real`),
+provided inflation :math:`\pi` is measured *the same way on the same window*
+as the price growth :math:`g`. :func:`~investval.growth.real_growth` does
+exactly that: it regresses the log of the price index on time over the
+window of the prices. Monthly index values are dated at the start of their
+month. A price index is published late, so the index may end up to three
+months before the last price; this is the lag of the reference CPI of US
+Treasury inflation-protected securities (31 CFR part 356, appendix B). A
+longer lag is refused rather than extrapolated (``max_lag_months``):
+
+.. code-block:: python
+
+   >>> import numpy as np
+   >>> from investval.growth import deflated_growth, real_growth
+   >>> def series(start, periods, freq, growth, base=100.0):
+   ...     dates = pd.date_range(start, periods=periods, freq=freq)
+   ...     years = np.asarray((dates - dates[0]).days) / 365.25
+   ...     return pd.Series(base * (1 + growth) ** years, index=dates)
+   >>> prices = series("2024-01-01", 9, "QS", 0.21)
+   >>> cpi = series("2023-06-01", 36, "MS", 0.10)
+   >>> out = real_growth(prices, cpi)
+   >>> round(out.nominal_growth, 4), round(out.inflation, 4), round(out.growth, 4)
+   (0.21, 0.1, 0.1)
+
+Taking monthly index values at their own dates costs little, because a
+price index moves smoothly. An exchange rate does not move smoothly, so
+growth in another currency must not be computed by dividing growth rates.
+:func:`~investval.growth.deflated_growth` divides each price by the rate in
+force on its own day (``max_staleness_days`` caps how old that rate may be)
+and fits the ratio. The deflator can be an exchange rate, the price of gold,
+or an exchange rate times a foreign price index (real growth in the foreign
+currency):
+
+.. code-block:: python
+
+   >>> rate = series("2023-06-01", 36, "MS", 0.10, base=80.0)
+   >>> round(deflated_growth(prices, rate).growth, 4)
+   0.1
+
+On common dates the two routes agree. The least-squares slope is linear in
+the response, so the slope of :math:`\ln(P/D)` equals the slope of
+:math:`\ln P` minus the slope of :math:`\ln D`.
+
+Small samples: shrinkage toward the group
+-----------------------------------------
+
+An asset or district with a handful of prices has a growth estimate that is
+mostly noise. Stein's paradox says that averaging it with the estimates of
+similar groups improves every group at once. The classic illustration is
+from Efron and Morris (1977): 18 baseball players' batting averages after
+45 times at bat, shrunk toward their grand average, predicted the rest of
+the season 3.5 times better in total squared error than the raw averages.
+:func:`~investval.growth.empirical_bayes_shrinkage` reproduces it:
+
+.. code-block:: python
+
+   >>> from investval.growth import empirical_bayes_shrinkage
+   >>> hits = np.array([18, 17, 16, 15, 14, 14, 13, 12, 11, 11,
+   ...                  10, 10, 10, 10, 10, 9, 8, 7])
+   >>> y = hits / 45
+   >>> se = np.sqrt(y.mean() * (1 - y.mean()) / 45)
+   >>> baseball = empirical_bayes_shrinkage(y, se, method="james_stein")
+   >>> round(baseball.mean, 3), round(float(baseball.shrunk[0]), 3)  # Clemente: .400
+   (0.265, 0.294)
+
+Each estimate :math:`y_i` with standard error :math:`\sigma_i` is pulled
+toward the pooled mean :math:`\mu` by the share
+:math:`B_i = \sigma_i^2 / (\sigma_i^2 + \tau^2)`. Here :math:`\tau^2` is
+the variance of the true values *between* groups, net of sampling error,
+estimated from the data by the Fay-Herriot moment equation (the default),
+the Prasad-Rao moment formula or the James-Stein rule. Shrink growth on the
+log scale: pass ``log_growth`` and ``standard_error`` from
+:func:`~investval.growth.log_linear_growth`, then convert back:
+
+.. code-block:: python
+
+   >>> districts = ["north", "south", "east", "west", "centre", "river"]
+   >>> log_growth = pd.Series([0.12, 0.02, 0.09, -0.04, 0.15, 0.06], index=districts)
+   >>> errors = pd.Series([0.03, 0.02, 0.08, 0.10, 0.06, 0.01], index=districts)
+   >>> pooled = empirical_bayes_shrinkage(log_growth, errors)
+   >>> round(pooled.mean, 3), round(pooled.between_variance, 5)
+   (0.068, 0.00136)
+   >>> pooled.shrinkage_factors.round(2)
+   north     0.40
+   south     0.23
+   east      0.83
+   west      0.88
+   centre    0.73
+   river     0.07
+   dtype: float64
+   >>> ranges = growth_range(np.expm1(pooled.shrunk), pooled.posterior_standard_errors)
+   >>> ranges.spans_zero
+   north     False
+   south      True
+   east      False
+   west       True
+   centre    False
+   river     False
+   dtype: bool
+
+The precise ``river`` estimate barely moves (factor 0.07). The noisy
+``west`` estimate of -4 % moves most of the way to the mean (factor 0.88).
+As a group collects more data, its factor falls and the weight flows back
+to its own estimate without any change to the code.
+
+Pitfalls:
+
+* Shrinkage does not turn ignorance into knowledge. A group without an
+  estimate (``nan``) gets the pooled mean with a factor of 1. That answer
+  is "as in the market on average", not an answer about the group; keep the
+  factor next to the number.
+* Over-shrinkage is the known risk: when :math:`\tau^2` is small, every
+  group gets nearly the same growth, and the differences you wanted to rank
+  disappear. ``retained_spread`` (0.36 above) is the spread of the shrunk
+  estimates over that of the raw ones. If the estimate of :math:`\tau^2` is
+  not positive, the function refuses by default instead of pooling silently
+  (``allow_complete_pooling=True`` pools).
+* The posterior standard errors treat :math:`\mu` and :math:`\tau^2` as
+  known, so with few groups they are too small (Prasad and Rao, 1990, give
+  the correction).
+* Shrink toward a group that is actually comparable. If every asset in a
+  building borrows the same proxy series, the building mean equals each
+  asset's estimate, and there is nothing to borrow from.
+
+Sources:
+
+* CFA Institute, `Global Investment Performance Standards for Firms
+  <https://www.gipsstandards.org/wp-content/uploads/2021/03/2020_gips_standards_firms.pdf>`_,
+  2020, provision 2.A.12.
+* `31 CFR part 356
+  <https://www.ecfr.gov/current/title-31/subtitle-B/chapter-II/subchapter-A/part-356>`_,
+  appendix B (reference CPI of inflation-protected Treasury securities).
+* B. Efron and C. Morris, `Data Analysis Using Stein's Estimator and its
+  Generalizations <https://doi.org/10.1080/01621459.1975.10479864>`_,
+  *JASA* 70(350), 1975, pp. 311-319.
+* B. Efron and C. Morris, `Stein's Paradox in Statistics
+  <https://efron.ckirby.su.domains/other/Article1977.pdf>`_, *Scientific
+  American* 236(5), 1977, pp. 119-127.
+* R. E. Fay and R. A. Herriot, `Estimates of Income for Small Places
+  <https://doi.org/10.1080/01621459.1979.10482505>`_, *JASA* 74(366), 1979,
+  pp. 269-277.
+* N. G. N. Prasad and J. N. K. Rao, `The Estimation of the Mean Squared
+  Error of Small-Area Estimators <https://doi.org/10.1080/01621459.1990.10475320>`_,
+  *JASA* 85(409), 1990, pp. 163-171.
