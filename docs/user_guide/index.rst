@@ -82,3 +82,4 @@ order.
 
    ratio_study
    intervals
+   auctions

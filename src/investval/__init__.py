@@ -16,6 +16,7 @@ from importlib.metadata import PackageNotFoundError, version
 from . import (
     accounting,
     acquisitions,
+    auctions,
     base,
     cashflows,
     cost_of_capital,
@@ -51,6 +52,7 @@ __all__ = [
     "__version__",
     "accounting",
     "acquisitions",
+    "auctions",
     "base",
     "cashflows",
     "config_context",

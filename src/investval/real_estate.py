@@ -30,6 +30,16 @@ and appraisers lean on capitalization rates and comparable sales (ch. 26) [1]_.
   :func:`comparable_property_value`; :func:`comparable_median_value` (the
   median comparable scaled to the property's area, with the jackknife
   shift of Efron's leave-one-out resampling as a stability check).
+* **Choosing comparables and testing the choice** (additions to the book) -
+  :func:`select_comparables` (the subject's own building first, as the
+  Fannie Mae Selling Guide prefers, then a radius widened until it holds
+  enough, with the basis of the choice recorded),
+  :func:`gaussian_distance_weights` (the kernel of geographically weighted
+  regression of Brunsdon, Fotheringham and Charlton),
+  :func:`adaptive_comparable_value` (selection, optional distance weights
+  and :func:`comparable_median_value` in one step) and
+  :func:`comparable_backtest` (each removed listing valued from the
+  listings live with it, the share of hits reported by basis).
 * **Undeveloped land** - :func:`land_breakeven_appreciation` and
   :func:`land_holding_npv`.
 * **Reservation price** (an addition to the book) - :func:`reservation_price`,
@@ -76,21 +86,27 @@ from .dcf import DCFResult, discount_cash_flows
 from .risk import FactorRegression
 
 __all__ = [
+    "AdaptiveComparableResult",
     "BreakevenAppreciationResult",
+    "ComparableBacktestResult",
     "ComparableMedianResult",
     "ComparablePropertyResult",
+    "ComparableSelectionResult",
     "HedonicPriceRegression",
     "PriceAreaElasticityResult",
     "PropertyCostOfCapitalResult",
     "PropertyDCFResult",
+    "adaptive_comparable_value",
     "asset_class_correlations",
     "asset_class_returns",
     "breakeven_appreciation",
     "capitalization_rate",
+    "comparable_backtest",
     "comparable_median_value",
     "comparable_property_value",
     "direct_capitalization_value",
     "effective_gross_income",
+    "gaussian_distance_weights",
     "implied_capitalization_rate",
     "land_breakeven_appreciation",
     "land_holding_npv",
@@ -102,6 +118,7 @@ __all__ = [
     "property_interest_coverage",
     "real_estate_tax_rate",
     "reservation_price",
+    "select_comparables",
 ]
 
 
@@ -1551,6 +1568,943 @@ def comparable_median_value(
         jackknife_shift=largest,
         stable=stable,
         shifts=shifts,
+    )
+
+
+#: The bases of a comparable valuation, from the most to the least specific.
+_COMPARABLE_BASES = ("same_building", "radius", "insufficient")
+
+#: Mean radius of the Earth in metres, :math:`R_1` of the Geodetic Reference
+#: System 1980 (H. Moritz, "Geodetic Reference System 1980", *Journal of
+#: Geodesy* 74, 2000, pp. 128-133, https://doi.org/10.1007/s001900050278).
+_EARTH_RADIUS = 6_371_008.8
+
+
+@dataclass(frozen=True, repr=False)
+class ComparableSelectionResult(Result):
+    r"""Outcome of :func:`select_comparables`.
+
+    Attributes
+    ----------
+    comparables : pandas.DataFrame
+        The rows of the candidates chosen, in their original order and with
+        their labels.
+    basis : str
+        How they were chosen: ``"same_building"`` (enough candidates in the
+        subject's building), ``"radius"`` (enough within ``radius``) or
+        ``"insufficient"`` (fewer than ``min_comparables`` within the largest
+        radius searched; ``comparables`` holds those found, possibly none).
+    radius : float
+        The radius at which the search stopped; ``nan`` for
+        ``"same_building"``, where no radius was used.
+    n_comparables : int
+        Number of rows in ``comparables``.
+    """
+
+    comparables: pd.DataFrame
+    basis: str
+    radius: float
+    n_comparables: int
+
+
+def _constant_like(x: Any, constant: float) -> Any:
+    """``constant`` in the shape, kind and labels of ``x``."""
+    if isinstance(x, pd.Series):
+        return pd.Series(constant, index=x.index, name=x.name, dtype=np.float64)
+    if isinstance(x, pd.DataFrame):
+        return pd.DataFrame(
+            constant, index=x.index, columns=x.columns, dtype=np.float64
+        )
+    return finalize(np.full(np.shape(x), constant, dtype=np.float64))
+
+
+def _check_frame(frame: Any, name: str, columns: list[str]) -> None:
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError(
+            f"{name} must be a pandas DataFrame; got {type(frame).__name__}"
+        )
+    for column in columns:
+        if column not in frame.columns:
+            raise ValueError(f"{name} needs a {column!r} column")
+
+
+def _check_search(
+    initial_radius: Any,
+    radius_multiplier: Any,
+    min_comparables: Any,
+    min_same_building: Any,
+    max_radius: Any,
+) -> None:
+    """Raise unless the parameters describe a search that ends."""
+    for name, number in (
+        ("initial_radius", initial_radius),
+        ("radius_multiplier", radius_multiplier),
+    ):
+        if not isinstance(number, (int, float, np.integer, np.floating)) or isinstance(
+            number, bool
+        ):
+            raise TypeError(f"{name} must be a number; got {type(number).__name__}")
+    if not (np.isfinite(initial_radius) and initial_radius > 0.0):
+        raise ValueError(f"initial_radius must be positive; got {initial_radius!r}")
+    if not (np.isfinite(radius_multiplier) and radius_multiplier > 1.0):
+        raise ValueError(
+            f"radius_multiplier must be greater than 1; got {radius_multiplier!r}"
+        )
+    for name, count in (
+        ("min_comparables", min_comparables),
+        ("min_same_building", min_same_building),
+    ):
+        if not isinstance(count, (int, np.integer)) or isinstance(count, bool):
+            raise TypeError(f"{name} must be an integer; got {type(count).__name__}")
+        if count < 1:
+            raise ValueError(f"{name} must be at least 1; got {count}")
+    if max_radius is not None and not max_radius >= initial_radius:
+        raise ValueError(
+            f"max_radius must be at least initial_radius ({initial_radius!r}); "
+            f"got {max_radius!r}"
+        )
+
+
+def _search(
+    distance: np.ndarray,
+    same: np.ndarray | None,
+    initial_radius: float,
+    radius_multiplier: float,
+    min_comparables: int,
+    min_same_building: int,
+    max_radius: float | None,
+) -> tuple[np.ndarray, str, float]:
+    """Rows chosen, basis and final radius; ``distance`` is clean (nan = unknown)."""
+    if same is not None and int(same.sum()) >= min_same_building:
+        return same.copy(), "same_building", float("nan")
+    known = np.isfinite(distance)
+    reach = float(distance[known].max()) if known.any() else -np.inf
+    radius = float(initial_radius)
+    while True:
+        inside = known & (distance <= radius)
+        if int(inside.sum()) >= min_comparables:
+            return inside, "radius", radius
+        last = radius >= max_radius if max_radius is not None else radius >= reach
+        if last:
+            return inside, "insufficient", radius
+        radius *= radius_multiplier
+        if max_radius is not None:
+            radius = min(radius, float(max_radius))
+
+
+def _clean_distance(frame: pd.DataFrame, column: str) -> np.ndarray:
+    d = frame[column].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+    negative = np.isfinite(d) & (d < 0.0)
+    domain_check(negative, "distance must be non-negative")
+    d[negative] = np.nan
+    return d
+
+
+def _same_flags(frame: pd.DataFrame, column: str | None) -> np.ndarray | None:
+    if column is None:
+        return None
+    if column not in frame.columns:
+        raise ValueError(
+            f"candidates needs a {column!r} column; pass same_building=None to "
+            "skip the same-building step"
+        )
+    return frame[column].to_numpy(dtype=bool, na_value=False)
+
+
+def select_comparables(
+    candidates: pd.DataFrame,
+    *,
+    initial_radius: float,
+    distance: str = "distance",
+    same_building: str | None = "same_building",
+    min_same_building: int = 3,
+    radius_multiplier: float = 1.5,
+    min_comparables: int = 5,
+    max_radius: float | None = None,
+) -> ComparableSelectionResult:
+    r"""Choose comparables: the subject's own building first, then an expanding radius.
+
+    The closer a comparable, the more of the subject's location it shares.
+    Appraisal guidelines therefore prefer comparables from the subject's own
+    project and ask for an explanation when the search goes beyond it [1]_.
+    This function applies that rule mechanically and records the outcome:
+
+    1. if at least ``min_same_building`` candidates are in the subject's
+       building, they are the comparables (basis ``"same_building"``);
+    2. otherwise the candidates within ``initial_radius`` of the subject are
+       taken, and the radius is multiplied by ``radius_multiplier`` (up to
+       ``max_radius``) until it holds ``min_comparables`` of them (basis
+       ``"radius"``);
+    3. if even the largest radius holds fewer, those found are returned
+       with the basis ``"insufficient"``.
+
+    The basis travels with the value so that a user can tell an estimate
+    from the subject's building from one from its neighbourhood, whose
+    accuracy usually differs (:func:`comparable_backtest` measures it). An
+    addition to the book.
+
+    Parameters
+    ----------
+    candidates : pandas.DataFrame
+        One row per candidate comparable (listings or sales already
+        filtered by type, size and date), with its distance to the subject
+        and a same-building flag.
+    initial_radius : float
+        First search radius, in the units of the distance column. There is
+        no default: a sensible start depends on the density of the market,
+        a few hundred metres in a city and kilometres in the country.
+    distance : str, default "distance"
+        Column with the distance to the subject. Rows with a missing
+        distance never fall within a radius but may still count as the
+        same building.
+    same_building : str or None, default "same_building"
+        Column of booleans, True for candidates in the subject's building
+        (for example ``candidates["building"] == subject_building``);
+        missing values count as False. ``None`` skips the same-building
+        step.
+    min_same_building : int, default 3
+        Fewest candidates in the subject's building to use them alone. The
+        default is the minimum number of comparables an appraisal must
+        report under the Fannie Mae Selling Guide [1]_.
+    radius_multiplier : float, default 1.5
+        Factor by which the radius grows at each step; above 1. The default
+        is the maintainers' choice, not a standard: each step multiplies
+        the area searched by 2.25.
+    min_comparables : int, default 5
+        Fewest candidates within the radius to stop the search. The default
+        is the maintainers' choice: more than the three of the same
+        building, because a neighbourhood is less homogeneous than a
+        building.
+    max_radius : float, optional
+        Largest radius to search. Without it the search widens until it
+        holds every candidate with a known distance.
+
+    Returns
+    -------
+    ComparableSelectionResult
+        The comparables, the basis, the final radius and the number of
+        comparables.
+
+    Raises
+    ------
+    TypeError
+        If ``candidates`` is not a DataFrame or a parameter has the wrong
+        type.
+    ValueError
+        If a column is missing, ``initial_radius`` is not positive,
+        ``radius_multiplier`` is not above 1, a minimum is below 1,
+        ``max_radius`` is below ``initial_radius``, or (under the default
+        ``invalid`` option) a distance is negative. Under ``"warn"`` and
+        ``"nan"`` a negative distance counts as unknown.
+
+    See Also
+    --------
+    adaptive_comparable_value : Select and value in one step.
+    gaussian_distance_weights : Weights that fall with distance.
+
+    Notes
+    -----
+    The radius stops at the first step :math:`r_k = \min(r_0 m^k, r_{\max})`
+    with at least ``min_comparables`` candidates within :math:`r_k`. The
+    same-building candidates are chosen before any radius, whatever their
+    recorded distance.
+
+    References
+    ----------
+    .. [1] Fannie Mae, *Selling Guide*, B4-1.3-08, "Comparable Sales": "A
+       minimum of three closed comparables must be reported", and comparables
+       from the same market area, "including subdivision or project", should
+       be used when possible,
+       https://selling-guide.fanniemae.com/sel/b4-1.3-08/comparable-sales.
+
+    Examples
+    --------
+    Two listings in the subject's building are too few, so the search goes
+    by radius: 500 m holds two candidates, 750 m three, 1,125 m five.
+
+    >>> import pandas as pd
+    >>> from investval.real_estate import select_comparables
+    >>> candidates = pd.DataFrame(
+    ...     {
+    ...         "distance": [0.0, 0.0, 600.0, 900.0, 1100.0, 4000.0],
+    ...         "same_building": [True, True, False, False, False, False],
+    ...     }
+    ... )
+    >>> res = select_comparables(candidates, initial_radius=500.0)
+    >>> res.basis, res.radius, res.n_comparables
+    ('radius', 1125.0, 5)
+    """
+    _check_frame(candidates, "candidates", [distance])
+    _check_search(
+        initial_radius,
+        radius_multiplier,
+        min_comparables,
+        min_same_building,
+        max_radius,
+    )
+    same = _same_flags(candidates, same_building)
+    d = _clean_distance(candidates, distance)
+    rows, basis, radius = _search(
+        d,
+        same,
+        float(initial_radius),
+        float(radius_multiplier),
+        int(min_comparables),
+        int(min_same_building),
+        None if max_radius is None else float(max_radius),
+    )
+    chosen = candidates[rows]
+    return ComparableSelectionResult(
+        comparables=chosen, basis=basis, radius=radius, n_comparables=len(chosen)
+    )
+
+
+def gaussian_distance_weights(distance: FloatLike, bandwidth: FloatLike) -> Any:
+    r"""Gaussian kernel weights that fall with the distance to the subject.
+
+    .. math::
+
+        w = \exp\left(-\frac{d^2}{2 h^2}\right)
+
+    A comparable at the subject weighs 1, one at the bandwidth :math:`h`
+    weighs :math:`e^{-1/2} \approx 0.61`, one at :math:`2h` about 0.14. It
+    is the kernel of geographically weighted regression [1]_, used here to
+    weigh comparables in :func:`comparable_median_value`. An addition to
+    the book.
+
+    Parameters
+    ----------
+    distance : float, array_like or pandas object
+        Distance of each comparable to the subject; non-negative.
+    bandwidth : float, array_like or pandas object
+        Kernel bandwidth :math:`h`, in the units of ``distance``; positive.
+
+    Returns
+    -------
+    float, ndarray or pandas object
+        Weights in :math:`(0, 1]`, of the kind of the inputs.
+
+    Raises
+    ------
+    ValueError
+        Under the default ``invalid`` option, if a distance is negative or
+        a bandwidth is not positive. Under ``"warn"`` and ``"nan"`` those
+        weights are ``nan``.
+
+    See Also
+    --------
+    adaptive_comparable_value : Applies the kernel with a bandwidth tied to
+        the search radius.
+
+    Notes
+    -----
+    The weight depends on the distance only through :math:`d / h`. A
+    kernel whose bandwidth grows with the search radius (an *adaptive*
+    kernel in the language of geographically weighted regression [2]_)
+    keeps a sparse neighbourhood from resting on its single nearest
+    comparable.
+
+    References
+    ----------
+    .. [1] C. Brunsdon, A. S. Fotheringham and M. E. Charlton,
+       "Geographically Weighted Regression: A Method for Exploring Spatial
+       Nonstationarity", *Geographical Analysis* 28(4), 1996, pp. 281-298,
+       https://doi.org/10.1111/j.1538-4632.1996.tb00936.x.
+    .. [2] A. S. Fotheringham, C. Brunsdon and M. Charlton, *Geographically
+       Weighted Regression: The Analysis of Spatially Varying
+       Relationships* (Wiley, 2002), ch. 2.
+
+    Examples
+    --------
+    >>> from investval.real_estate import gaussian_distance_weights
+    >>> gaussian_distance_weights([0.0, 250.0, 500.0], 250.0).round(3).tolist()
+    [1.0, 0.607, 0.135]
+    """
+    d, h = prepare(distance, bandwidth)
+    mask = combine_masks(
+        domain_check(d < 0.0, "distance must be non-negative"),
+        domain_check(h <= 0.0, "bandwidth must be positive"),
+    )
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        w = np.exp(-0.5 * (d / h) ** 2)
+    return finalize(apply_mask(w, mask))
+
+
+@dataclass(frozen=True, repr=False)
+class AdaptiveComparableResult(Result):
+    r"""Outcome of :func:`adaptive_comparable_value`.
+
+    Attributes
+    ----------
+    value : float, ndarray or pandas object
+        The (weighted) median comparable scaled to the subject's area, as
+        in :func:`comparable_median_value`; ``nan`` when no comparable was
+        found.
+    basis : str
+        ``"same_building"``, ``"radius"`` or ``"insufficient"``
+        (:func:`select_comparables`).
+    radius : float
+        Radius at which the search stopped; ``nan`` for
+        ``"same_building"``.
+    n_comparables : int
+        Number of comparables the value rests on.
+    jackknife_shift : float
+        Largest relative change of the value when one comparable is
+        dropped; ``nan`` with fewer than two.
+    stable : bool
+        True where ``jackknife_shift`` does not exceed ``max_shift``.
+    comparables : pandas.DataFrame
+        The comparables used, with their labels and a ``weight`` column (1
+        without distance weighting).
+    """
+
+    value: Any
+    basis: str
+    radius: float
+    n_comparables: int
+    jackknife_shift: float
+    stable: bool
+    comparables: pd.DataFrame
+
+
+def adaptive_comparable_value(
+    candidates: pd.DataFrame,
+    area: FloatLike,
+    *,
+    initial_radius: float,
+    distance: str = "distance",
+    same_building: str | None = "same_building",
+    min_same_building: int = 3,
+    radius_multiplier: float = 1.5,
+    min_comparables: int = 5,
+    max_radius: float | None = None,
+    area_elasticity: float = 1.0,
+    distance_weighting: bool = False,
+    bandwidth_ratio: float = 0.5,
+    max_shift: float = 0.20,
+) -> AdaptiveComparableResult:
+    r"""Value a property from comparables chosen by building, then by an expanding radius.
+
+    Combines three steps: :func:`select_comparables` chooses the
+    comparables (the subject's building if it has enough, otherwise the
+    smallest radius that holds enough), optional
+    :func:`gaussian_distance_weights` weigh them by distance, and
+    :func:`comparable_median_value` takes the weighted median scaled to the
+    subject's area and checks its stability with the jackknife. The result
+    keeps the basis next to the value. An addition to the book.
+
+    Parameters
+    ----------
+    candidates : pandas.DataFrame
+        One row per candidate with the columns ``price``, ``area`` (not
+        needed when ``area_elasticity`` is 0), the distance column and the
+        same-building column. Rows with a missing price, or a missing area
+        when the area is needed, are left out before the search.
+    area : float, array_like or pandas object
+        Area of the property to value. Ignored (and may be ``nan``) when
+        ``area_elasticity`` is 0.
+    initial_radius : float
+        First search radius, in the units of the distance column; see
+        :func:`select_comparables`.
+    distance, same_building, min_same_building, radius_multiplier, min_comparables, max_radius
+        The search, as in :func:`select_comparables`.
+    area_elasticity : float, default 1.0
+        Elasticity of price with respect to area
+        (:func:`price_area_elasticity`); 0 compares whole units (a rent per
+        parking space), 1 compares per unit of area.
+    distance_weighting : bool, default False
+        Weigh the comparables of a radius search with the Gaussian kernel,
+        bandwidth ``bandwidth_ratio * radius``. Comparables of the
+        same building are never weighted. Off by default: in a backtest of
+        asking prices the weighting reduced the tendency of neighbourhood
+        estimates to undervalue expensive and overvalue cheap properties
+        for sale prices but did not measurably help for rents. Turn it on
+        after a backtest of your own (:func:`comparable_backtest`).
+    bandwidth_ratio : float, default 0.5
+        Kernel bandwidth as a share of the final radius; positive. With
+        the default, a comparable at the edge of the circle weighs
+        :math:`e^{-2} \approx 0.14`. The maintainers' choice, fixed before
+        any test and not fitted.
+    max_shift : float, default 0.20
+        Stability threshold of :func:`comparable_median_value`.
+
+    Returns
+    -------
+    AdaptiveComparableResult
+        The value, the basis, the radius, the number of comparables, the
+        jackknife shift, the stability flag and the comparables used.
+
+    Raises
+    ------
+    TypeError
+        If ``candidates`` is not a DataFrame or a parameter has the wrong
+        type.
+    ValueError
+        If a column is missing, a search parameter is invalid,
+        ``bandwidth_ratio`` is not positive, or (under the default
+        ``invalid`` option) a candidate's price or area is not positive, a
+        distance is negative or the subject's area is not positive. Under
+        ``"warn"`` and ``"nan"`` invalid candidates are left out.
+
+    See Also
+    --------
+    comparable_backtest : Measure the accuracy of these values by basis.
+
+    Notes
+    -----
+    Only the search radius enters the bandwidth: as the circle widens in a
+    sparse area, the kernel widens with it, so a value never rests on a
+    single near comparable. With ``area_elasticity`` 0 the areas of the
+    comparables are not used at all.
+
+    Examples
+    --------
+    Three listings in the subject's building are enough; the cheaper
+    neighbourhood does not enter.
+
+    >>> import pandas as pd
+    >>> from investval.real_estate import adaptive_comparable_value
+    >>> candidates = pd.DataFrame(
+    ...     {
+    ...         "price": [1.2e6, 1.3e6, 1.4e6, 0.9e6, 0.9e6, 0.9e6],
+    ...         "area": [14.0, 14.0, 14.0, 14.0, 14.0, 14.0],
+    ...         "distance": [0.0, 0.0, 0.0, 300.0, 400.0, 500.0],
+    ...         "same_building": [True, True, True, False, False, False],
+    ...     }
+    ... )
+    >>> res = adaptive_comparable_value(candidates, 14.0, initial_radius=500.0)
+    >>> res.value, res.basis, res.n_comparables
+    (1300000.0, 'same_building', 3)
+    """
+    _check_frame(candidates, "candidates", ["price"])
+    if not np.isscalar(area_elasticity) or isinstance(area_elasticity, (str, bool)):
+        raise TypeError("area_elasticity must be a number")
+    if not isinstance(bandwidth_ratio, (int, float, np.integer, np.floating)) or not (
+        np.isfinite(bandwidth_ratio) and bandwidth_ratio > 0.0
+    ):
+        raise ValueError(f"bandwidth_ratio must be positive; got {bandwidth_ratio!r}")
+    beta = float(area_elasticity)
+    needs_area = beta != 0.0
+    if needs_area:
+        _check_frame(candidates, "candidates", ["area"])
+    price = candidates["price"].to_numpy(dtype=np.float64, na_value=np.nan)
+    if needs_area:
+        comp_area = candidates["area"].to_numpy(dtype=np.float64, na_value=np.nan)
+    else:
+        comp_area = np.ones(price.size)
+    known = np.isfinite(price) & np.isfinite(comp_area)
+    bad = known & ((price <= 0.0) | (comp_area <= 0.0))
+    domain_check(bad, "the candidates' price and area must be positive")
+    pool = candidates[known & ~bad]
+    selection = select_comparables(
+        pool,
+        initial_radius=initial_radius,
+        distance=distance,
+        same_building=same_building,
+        min_same_building=min_same_building,
+        radius_multiplier=radius_multiplier,
+        min_comparables=min_comparables,
+        max_radius=max_radius,
+    )
+    comps = selection.comparables
+    if distance_weighting and selection.basis != "same_building":
+        weights = gaussian_distance_weights(
+            comps[distance].astype(np.float64), bandwidth_ratio * selection.radius
+        )
+    else:
+        weights = pd.Series(1.0, index=comps.index)
+    used = comps.assign(weight=weights)
+    if selection.n_comparables == 0:
+        a = prepare(area)[0]
+        return AdaptiveComparableResult(
+            value=finalize(a * np.nan),
+            basis=selection.basis,
+            radius=selection.radius,
+            n_comparables=0,
+            jackknife_shift=float("nan"),
+            stable=False,
+            comparables=used,
+        )
+    frame = pd.DataFrame(
+        {
+            "price": comps["price"],
+            "area": comps["area"] if needs_area else 1.0,
+        },
+        index=comps.index,
+    )
+    median = comparable_median_value(
+        frame,
+        area if needs_area else 1.0,
+        area_elasticity=beta,
+        weights=weights,
+        max_shift=max_shift,
+    )
+    value = median.value
+    if not needs_area:
+        # With no elasticity the value is the median price whatever the area
+        # (even a missing one); keep the kind and the labels of ``area``.
+        value = _constant_like(prepare(area)[0], median.median_price)
+    return AdaptiveComparableResult(
+        value=value,
+        basis=selection.basis,
+        radius=selection.radius,
+        n_comparables=selection.n_comparables,
+        jackknife_shift=median.jackknife_shift,
+        stable=median.stable,
+        comparables=used,
+    )
+
+
+@dataclass(frozen=True, repr=False)
+class ComparableBacktestResult(Result):
+    r"""Outcome of :func:`comparable_backtest`.
+
+    Attributes
+    ----------
+    estimates : pandas.DataFrame
+        One row per removed listing that could be valued, indexed like the
+        listings, with the columns ``estimate``, ``actual`` (its last
+        price), ``ratio`` (estimate over actual), ``basis``,
+        ``n_comparables``, ``radius``, ``jackknife_shift``, ``stable`` and
+        ``within_tolerance``.
+    hit_share : pandas.Series
+        Share of estimates within ``tolerance`` of the actual price, by
+        basis (``"same_building"``, ``"radius"``, ``"insufficient"``);
+        ``nan`` for a basis with no estimate.
+    n_estimates : pandas.Series
+        Number of estimates by basis.
+    n_unvalued : int
+        Removed listings left without an estimate: no comparable was live
+        at the time, or the listing lacked the area the valuation needs.
+    tolerance : float
+        The tolerance used.
+    """
+
+    estimates: pd.DataFrame
+    hit_share: pd.Series
+    n_estimates: pd.Series
+    n_unvalued: int
+    tolerance: float
+
+
+def _check_share(value: Any, name: str) -> float:
+    if (
+        not isinstance(value, (int, float, np.integer, np.floating))
+        or isinstance(value, bool)
+        or not (np.isfinite(value) and value >= 0.0)
+    ):
+        raise ValueError(f"{name} must be non-negative; got {value!r}")
+    return float(value)
+
+
+def comparable_backtest(
+    listings: pd.DataFrame,
+    *,
+    initial_radius: float,
+    price: str = "price",
+    area: str = "area",
+    start: str = "start",
+    end: str = "end",
+    removed: str = "removed",
+    coordinates: tuple[str, str] = ("x", "y"),
+    geographic: bool = False,
+    building: str | None = "building",
+    min_same_building: int = 3,
+    radius_multiplier: float = 1.5,
+    min_comparables: int = 5,
+    max_radius: float | None = None,
+    area_elasticity: float = 1.0,
+    area_tolerance: float | None = None,
+    exclude_relistings: bool = True,
+    distance_weighting: bool = False,
+    bandwidth_ratio: float = 0.5,
+    max_shift: float = 0.20,
+    tolerance: float = 0.20,
+) -> ComparableBacktestResult:
+    r"""Backtest comparable valuation in time order: value each removed listing from those live with it.
+
+    A listing that leaves the market is a test case with a known answer,
+    its last price. Each one is valued with
+    :func:`adaptive_comparable_value` from the other listings that were on
+    the market at some time while it was (a listing that appeared after it
+    was removed is never used: the estimate must not see the future), and
+    the estimate is compared with the last price. The result is the share
+    of estimates within ``tolerance`` *by basis*: an estimate from the
+    subject's building and one from its neighbourhood usually differ in
+    accuracy, and an average over both describes neither. This is
+    cross-validation that respects time order, as forecast evaluation
+    requires [2]_; the share within a band is the dispersion figure the
+    European standards for automated valuation models quote most often
+    [1]_. An addition to the book.
+
+    Parameters
+    ----------
+    listings : pandas.DataFrame
+        One row per listing of one property type and one kind of deal
+        (sales or rents), with the columns named below. Rows with a missing
+        price are left out.
+    initial_radius : float
+        First search radius, in metres when ``geographic`` is True,
+        otherwise in the units of the coordinates; see
+        :func:`select_comparables`.
+    price, area, start, end, removed : str
+        Column names: the last price, the area (needed when
+        ``area_elasticity`` is not 0 or ``area_tolerance`` is given), the
+        time the listing appeared and the time it was last seen or removed
+        (timestamps or numbers; a missing end means still on the market),
+        and a flag, True for listings that were removed and so are valued.
+    coordinates : tuple of two str, default ("x", "y")
+        Columns with the position: planar coordinates, or latitude and
+        longitude in degrees when ``geographic`` is True. A listing with a
+        missing position can still be a same-building comparable.
+    geographic : bool, default False
+        Measure distances on the sphere with the equirectangular
+        approximation at the subject's latitude, in metres; accurate to a
+        fraction of a percent over the few kilometres of a search.
+    building : str or None, default "building"
+        Column with a building key (an address normalized to street and
+        number, a cadastral number); ``None`` skips the same-building step.
+    min_same_building, radius_multiplier, min_comparables, max_radius
+        The search, as in :func:`select_comparables`.
+    area_elasticity, distance_weighting, bandwidth_ratio, max_shift
+        The valuation, as in :func:`adaptive_comparable_value`.
+    area_tolerance : float, optional
+        Use as comparables only listings whose area is within this share
+        of the subject's (0.4 keeps 60 % to 140 %); applied when the
+        subject's area is known. No restriction by default.
+    exclude_relistings : bool, default True
+        Leave out comparables in the same building with the same price and
+        area as the subject: they are usually the same unit listed again
+        and would give the answer away.
+    tolerance : float, default 0.20
+        Half-width of the band of a hit, :math:`|\hat V / P - 1| \le`
+        ``tolerance``. The default :math:`\pm 20\,\%` is the wider of the
+        two bands (10 % and 20 %) of the European standards [1]_, as in
+        :func:`investval.ratio_study.ratio_study`.
+
+    Returns
+    -------
+    ComparableBacktestResult
+        The estimate of each removed listing and the hit share and number
+        of estimates by basis.
+
+    Raises
+    ------
+    TypeError
+        If ``listings`` is not a DataFrame or a parameter has the wrong
+        type.
+    ValueError
+        If a column is missing, ``coordinates`` does not name two columns,
+        a listing has no start time, a removed listing has no end time, a
+        search parameter is invalid, ``tolerance`` or ``area_tolerance`` is
+        negative, or (under the default ``invalid`` option) a price or a
+        needed area is not positive. Under ``"warn"`` and ``"nan"`` such
+        listings are left out.
+
+    See Also
+    --------
+    adaptive_comparable_value : The valuation tested.
+    investval.ratio_study.ratio_study : IAAO measures of the same
+        estimates (``estimates["estimate"]`` against ``estimates["actual"]``).
+
+    Notes
+    -----
+    The fact is the last asking price, not a transaction price: the
+    backtest measures how well the method reproduces the market's asking
+    prices. Two listings are live together when their periods on the
+    market overlap; the comparable's last price is used as it is.
+
+    References
+    ----------
+    .. [1] European AVM Alliance, *European Standards for Statistical
+       Valuation Methods*, 3rd ed. (effective 1 March 2022), section 5.2,
+       "Accuracy",
+       https://www.europeanavmalliance.org/files/eaa/Downloads/EAA_Standards_3rd_Edition.pdf.
+    .. [2] R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles
+       and Practice*, 3rd ed. (OTexts, 2021), sec. 5.10, "Time series
+       cross-validation", https://otexts.com/fpp3/tscv.html.
+
+    Examples
+    --------
+    One removed listing and three others in its building, on the market at
+    the same time:
+
+    >>> import pandas as pd
+    >>> from investval.real_estate import comparable_backtest
+    >>> listings = pd.DataFrame(
+    ...     {
+    ...         "price": [10_000.0, 12_000.0, 12_100.0, 12_200.0],
+    ...         "building": ["1 Main Street"] * 4,
+    ...         "x": [0.0] * 4,
+    ...         "y": [0.0] * 4,
+    ...         "start": pd.to_datetime(["2026-09-01"] * 4),
+    ...         "end": pd.to_datetime(["2026-09-20"] * 4),
+    ...         "removed": [True, False, False, False],
+    ...     }
+    ... )
+    >>> res = comparable_backtest(listings, initial_radius=500.0, area_elasticity=0.0)
+    >>> first = res.estimates.loc[0]
+    >>> float(first["estimate"]), first["basis"]
+    (12100.0, 'same_building')
+    >>> float(res.hit_share["same_building"])
+    0.0
+    """
+    if not isinstance(listings, pd.DataFrame):
+        raise TypeError(
+            f"listings must be a pandas DataFrame; got {type(listings).__name__}"
+        )
+    if (
+        not isinstance(coordinates, (tuple, list))
+        or len(coordinates) != 2
+        or not all(isinstance(c, str) for c in coordinates)
+    ):
+        raise ValueError(f"coordinates must name two columns; got {coordinates!r}")
+    if not np.isscalar(area_elasticity) or isinstance(area_elasticity, (str, bool)):
+        raise TypeError("area_elasticity must be a number")
+    tol = _check_share(tolerance, "tolerance")
+    corridor = (
+        None
+        if area_tolerance is None
+        else _check_share(area_tolerance, "area_tolerance")
+    )
+    _check_search(
+        initial_radius,
+        radius_multiplier,
+        min_comparables,
+        min_same_building,
+        max_radius,
+    )
+    beta = float(area_elasticity)
+    needs_area = beta != 0.0
+    uses_area = needs_area or corridor is not None
+    columns = [price, start, end, removed, *coordinates]
+    if uses_area:
+        columns.append(area)
+    if building is not None:
+        columns.append(building)
+    _check_frame(listings, "listings", columns)
+
+    p = listings[price].to_numpy(dtype=np.float64, na_value=np.nan)
+    # The area also identifies relistings, so it is read whenever it exists.
+    s = (
+        listings[area].to_numpy(dtype=np.float64, na_value=np.nan)
+        if area in listings.columns
+        else np.full(p.size, np.nan)
+    )
+    domain_check(np.isfinite(p) & (p <= 0.0), "listing prices must be positive")
+    bad_area = np.isfinite(s) & (s <= 0.0) if uses_area else np.zeros(p.size, bool)
+    domain_check(bad_area, "listing areas must be positive")
+    keep = np.isfinite(p) & (p > 0.0) & ~bad_area
+    frame = listings[keep]
+    p, s = p[keep], s[keep]
+    t0 = frame[start].to_numpy()
+    t1 = frame[end].to_numpy()
+    if pd.isna(t0).any():
+        raise ValueError("every listing needs a start time")
+    open_ended = pd.isna(t1)
+    is_removed = frame[removed].to_numpy(dtype=bool, na_value=False)
+    if (is_removed & open_ended).any():
+        raise ValueError("removed listings need an end time")
+    c0 = frame[coordinates[0]].to_numpy(dtype=np.float64, na_value=np.nan)
+    c1 = frame[coordinates[1]].to_numpy(dtype=np.float64, na_value=np.nan)
+    keys = frame[building].to_numpy(dtype=object) if building is not None else None
+
+    records = []
+    labels = []
+    unvalued = 0
+    for i in np.flatnonzero(is_removed):
+        live = (t0 <= t1[i]) & (open_ended | (t1 >= t0[i]))
+        live[i] = False
+        if needs_area and not np.isfinite(s[i]):
+            unvalued += 1
+            continue
+        if corridor is not None and np.isfinite(s[i]):
+            live &= (s >= s[i] * (1.0 - corridor)) & (s <= s[i] * (1.0 + corridor))
+        if keys is not None and not pd.isna(keys[i]):
+            same = np.asarray(keys == keys[i], dtype=bool)
+        else:
+            same = np.zeros(p.size, dtype=bool)
+        if exclude_relistings:
+            live &= ~(same & (p == p[i]) & (s == s[i]))
+        if geographic:
+            dlat = np.radians(c0 - c0[i])
+            dlon = np.radians(c1 - c1[i]) * np.cos(np.radians(c0[i]))
+            d = _EARTH_RADIUS * np.hypot(dlat, dlon)
+        else:
+            d = np.hypot(c0 - c0[i], c1 - c1[i])
+        candidates = pd.DataFrame(
+            {
+                "price": p[live],
+                "area": s[live],
+                "distance": d[live],
+                "same_building": same[live],
+            },
+            index=frame.index[live],
+        )
+        res = adaptive_comparable_value(
+            candidates,
+            float(s[i]) if needs_area else 1.0,
+            initial_radius=initial_radius,
+            same_building=None if keys is None else "same_building",
+            min_same_building=min_same_building,
+            radius_multiplier=radius_multiplier,
+            min_comparables=min_comparables,
+            max_radius=max_radius,
+            area_elasticity=beta,
+            distance_weighting=distance_weighting,
+            bandwidth_ratio=bandwidth_ratio,
+            max_shift=max_shift,
+        )
+        if res.n_comparables == 0:
+            unvalued += 1
+            continue
+        labels.append(frame.index[int(i)])
+        records.append(
+            (
+                float(res.value),
+                float(p[i]),
+                res.basis,
+                res.n_comparables,
+                res.radius,
+                res.jackknife_shift,
+                res.stable,
+            )
+        )
+    estimates = pd.DataFrame(
+        records,
+        columns=[
+            "estimate",
+            "actual",
+            "basis",
+            "n_comparables",
+            "radius",
+            "jackknife_shift",
+            "stable",
+        ],
+        index=pd.Index(labels, name=listings.index.name),
+    ).astype(
+        {
+            "estimate": np.float64,
+            "actual": np.float64,
+            "basis": object,
+            "n_comparables": np.int64,
+            "radius": np.float64,
+            "jackknife_shift": np.float64,
+            "stable": bool,
+        }
+    )
+    estimates.insert(2, "ratio", estimates["estimate"] / estimates["actual"])
+    estimates["within_tolerance"] = (estimates["ratio"] - 1.0).abs() <= tol
+    by_basis = estimates.groupby("basis")["within_tolerance"]
+    bases = pd.Index(_COMPARABLE_BASES, name="basis")
+    n_estimates = by_basis.size().reindex(bases, fill_value=0).astype(np.int64)
+    hit_share = by_basis.mean().reindex(bases).astype(np.float64)
+    return ComparableBacktestResult(
+        estimates=estimates,
+        hit_share=hit_share.rename("hit_share"),
+        n_estimates=n_estimates.rename("n_estimates"),
+        n_unvalued=unvalued,
+        tolerance=tol,
     )
 
 

@@ -21,7 +21,7 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
-Current development version: `0.2.0.dev1`.
+Current development version: `0.2.0.dev2`.
 
 ### Added
 
@@ -37,6 +37,14 @@ Current development version: `0.2.0.dev1`.
 - `real_estate.price_area_elasticity`, the `area_elasticity` option of
   `comparable_property_value`, and `real_estate.comparable_median_value` with a jackknife
   stability check of the median of comparables.
+- `real_estate.select_comparables` (the subject's own building first, then an expanding radius,
+  with the basis recorded), `real_estate.gaussian_distance_weights`,
+  `real_estate.adaptive_comparable_value` and `real_estate.comparable_backtest` (a
+  time-ordered backtest with the hit share by basis).
+- `investval.auctions` (an addition to the book): the auction premium over the starting price
+  as a point mass at the start plus empirical or lognormal positive premia, with an interval
+  of the contested share clustered by auction day; `win_probability`, `sufficient_bid`,
+  `expected_purchase_price` and `expected_auction_npv` with a maximum price.
 
 ### Changed
 

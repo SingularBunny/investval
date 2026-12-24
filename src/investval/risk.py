@@ -1684,8 +1684,8 @@ _SP_MEDIANS = {
     "book_debt_to_capital": (0.123, 0.352, 0.368, 0.445, 0.525, 0.732, 0.989),
 }
 _SP_SOURCE = (
-    f"{_BOOK}, ch. 4, table 4.3 (p. 132 of the Russian translation, Альпина "
-    "Паблишер, 2025): median "
+    f"{_BOOK}, ch. 4, table 4.3 (p. 132 of the Russian translation, Alpina "
+    "Publisher, 2025): median "
     "financial ratios of S&P-rated industrial companies, 2007-2009; "
     "underlying data: Standard & Poor's"
 )

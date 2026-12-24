@@ -349,6 +349,160 @@ it fell within the band markedly less often. Set it to the accuracy band
 of your own backtest. The shift is a sensitivity check, not a variance:
 the jackknife is known to estimate the variance of a median badly.
 
+Choosing the comparables: the building first, then a radius
+-----------------------------------------------------------
+
+*An addition to the book.* Which comparables enter the median matters as
+much as how they are averaged. A neighbourhood median answers "what do
+units around here cost", not "what do units in this building cost". The
+two agree on average and differ exactly where the building differs from
+its neighbourhood, which is where a valuation is needed most. The Fannie
+Mae Selling Guide (B4-1.3-08, "Comparable Sales",
+https://selling-guide.fanniemae.com/sel/b4-1.3-08/comparable-sales) asks
+for at least three comparables, from the subject's own project when
+possible, and for an explanation when the search goes beyond it.
+:func:`investval.real_estate.select_comparables` applies that rule
+mechanically:
+
+1. at least ``min_same_building`` (default 3) candidates in the subject's
+   building: they are the comparables, basis ``"same_building"``;
+2. otherwise a circle of ``initial_radius``, widened by
+   ``radius_multiplier`` (default 1.5) up to ``max_radius`` until it holds
+   ``min_comparables`` (default 5), basis ``"radius"``;
+3. fewer than that within the largest circle: basis ``"insufficient"``.
+
+``initial_radius`` has no default, because a sensible start depends on how
+dense the market is. The two in the subject's building below are too few,
+so the circle grows from 500 m through 750 m to 1,125 m, the first rung
+that holds five:
+
+.. code-block:: python
+
+   >>> import pandas as pd
+   >>> from investval.real_estate import adaptive_comparable_value, select_comparables
+   >>> candidates = pd.DataFrame(
+   ...     {
+   ...         "price": [1.50e6, 1.55e6, 2.05e6, 2.10e6, 1.20e6, 1.25e6, 1.20e6, 1.30e6],
+   ...         "area": [14.0, 15.0, 14.0, 15.0, 14.0, 15.0, 14.0, 16.0],
+   ...         "distance": [0.0, 0.0, 150.0, 220.0, 900.0, 1000.0, 1050.0, 1400.0],
+   ...         "same_building": [True, True] + [False] * 6,
+   ...     }
+   ... )
+   >>> sel = select_comparables(candidates, initial_radius=500.0)
+   >>> sel.basis, sel.radius, sel.n_comparables
+   ('radius', 1125.0, 7)
+
+:func:`investval.real_estate.adaptive_comparable_value` selects and values
+in one step (with :func:`~investval.real_estate.comparable_median_value`)
+and keeps the basis, the radius and the jackknife stability next to the
+value:
+
+.. code-block:: python
+
+   >>> res = adaptive_comparable_value(candidates, 14.0, initial_radius=500.0)
+   >>> res.value, res.basis, res.n_comparables, res.stable
+   (1500000.0, 'radius', 7, True)
+
+Store the basis with the value: a user should be able to tell an estimate
+from the subject's building from an estimate from its neighbourhood.
+
+**Weighting by distance.** In a circle, the far comparables count as much
+as the near ones, so the estimate is pulled towards the middle of the
+neighbourhood: expensive units are undervalued and cheap ones overvalued,
+the regressivity a ratio study measures
+(:func:`investval.ratio_study.ratio_study`).
+``distance_weighting=True`` weighs the comparables with the Gaussian kernel
+of geographically weighted regression, :math:`w = \exp(-d^2 / 2h^2)`
+(C. Brunsdon, A. S. Fotheringham and M. E. Charlton, *Geographical
+Analysis* 28(4), 1996, https://doi.org/10.1111/j.1538-4632.1996.tb00936.x;
+:func:`investval.real_estate.gaussian_distance_weights`). The bandwidth
+:math:`h` is half the radius at which the search stopped
+(``bandwidth_ratio=0.5``), so the kernel widens with the circle and a
+sparse area does not end up resting on its single nearest comparable:
+
+.. code-block:: python
+
+   >>> weighted = adaptive_comparable_value(
+   ...     candidates, 14.0, initial_radius=500.0, distance_weighting=True
+   ... )
+   >>> weighted.value, weighted.comparables["weight"].round(2).tolist()
+   (1550000.0, [1.0, 1.0, 0.97, 0.93, 0.28, 0.21, 0.18])
+
+Weighting is off by default. In a backtest of asking prices it reduced the
+regressivity of neighbourhood estimates for sale prices but did not help
+measurably for rents. Turn it on only after a backtest of your own data
+shows it helps. Comparables from the subject's building are never
+weighted.
+
+Testing the choice: a backtest in time order
+--------------------------------------------
+
+*An addition to the book.* A listing that leaves the market is a test case
+with a known answer, its last price.
+:func:`investval.real_estate.comparable_backtest` values every removed
+listing from the other listings that were on the market at some time
+while it was. A listing that appeared after the removal is never used, so
+the estimate cannot see the future: this is time-series cross-validation
+(R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and
+Practice*, 3rd ed., sec. 5.10, https://otexts.com/fpp3/tscv.html). The
+result is the share of estimates within ``tolerance`` (default
+:math:`\pm 20\,\%`, the wider of the two bands of the European AVM
+Alliance standards that :func:`~investval.ratio_study.ratio_study` also
+reports) **by basis**. Columns are named by arguments; ``geographic=True``
+reads latitude and longitude in degrees and measures metres.
+
+A synthetic market of 40 buildings on a 300 m grid, each with its own
+price level, and 200 listings over ten months:
+
+.. code-block:: python
+
+   >>> import numpy as np
+   >>> from investval.real_estate import comparable_backtest
+   >>> rng = np.random.default_rng(0)
+   >>> n = 200
+   >>> building = rng.integers(0, 40, n)
+   >>> x = building % 8 * 300.0 + rng.normal(0, 20, n)
+   >>> y = building // 8 * 300.0 + rng.normal(0, 20, n)
+   >>> level = 1.0e6 * (1.0 + 0.5 * np.sin(building))
+   >>> price = level * rng.lognormal(0.0, 0.08, n)
+   >>> start = pd.Timestamp("2026-01-01") + pd.to_timedelta(
+   ...     rng.integers(0, 300, n), unit="D"
+   ... )
+   >>> end = start + pd.to_timedelta(rng.integers(10, 90, n), unit="D")
+   >>> listings = pd.DataFrame(
+   ...     {
+   ...         "price": price,
+   ...         "building": building,
+   ...         "x": x,
+   ...         "y": y,
+   ...         "start": start,
+   ...         "end": end,
+   ...         "removed": end < pd.Timestamp("2026-10-01"),
+   ...     }
+   ... )
+   >>> res = comparable_backtest(listings, initial_radius=300.0, area_elasticity=0.0)
+   >>> res.n_estimates.to_dict()
+   {'same_building': 40, 'radius': 106, 'insufficient': 0}
+   >>> res.hit_share.round(2).to_dict()
+   {'same_building': 0.92, 'radius': 0.4, 'insufficient': nan}
+
+The two bases differ by a factor of two, and an average over both would
+describe neither. Report the accuracy of the basis a value was made on.
+``res.estimates`` holds every estimate with its basis, radius and
+stability. Pass ``estimates["estimate"]`` and ``estimates["actual"]`` to
+:func:`~investval.ratio_study.ratio_study` for the IAAO measures. Pitfalls:
+
+* the last asking price is not a transaction price, so the backtest
+  measures how well the method reproduces asking prices;
+* the same unit listed again is the answer in disguise:
+  ``exclude_relistings`` (on by default) drops comparables in the same
+  building with the same price and area;
+* filter the listings (property type, kind of deal, plausible prices)
+  before the backtest, because they define the market;
+* ``area_elasticity=0`` compares whole units (a rent per parking space),
+  1 compares per unit of area; ``area_tolerance`` keeps only comparables
+  of similar size.
+
 Undeveloped land
 ================
 

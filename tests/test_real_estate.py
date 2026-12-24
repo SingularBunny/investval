@@ -1354,3 +1354,650 @@ class TestComparableMedianValue:
         with iv.config_context(invalid="nan"):
             res = rem.comparable_median_value(TWO_LEVELS, np.array([-1.0, 14.0]))
         assert np.isnan(res.value[0]) and res.value[1] == 1.1e6
+
+
+# ---------------------------------------------------------------------------
+# Comparable selection: own building first, then an expanding radius
+# ---------------------------------------------------------------------------
+def _candidates(distance, same=None, price=None, area=None):
+    n = len(distance)
+    return pd.DataFrame(
+        {
+            "distance": distance,
+            "same_building": [False] * n if same is None else same,
+            "price": [1.0e6 + 1.0e4 * i for i in range(n)] if price is None else price,
+            "area": [14.0] * n if area is None else area,
+        },
+        index=[f"c{i}" for i in range(n)],
+    )
+
+
+class TestSelectComparables:
+    def test_three_in_the_same_building_are_enough(self):
+        cands = _candidates(
+            [0.0, 0.0, 0.0, 100.0, 200.0, 300.0, 400.0, 500.0],
+            same=[True, True, True] + [False] * 5,
+        )
+        res = rem.select_comparables(cands, initial_radius=500.0)
+        assert isinstance(res, rem.ComparableSelectionResult)
+        assert res.basis == "same_building"
+        assert res.n_comparables == 3
+        assert np.isnan(res.radius)
+        assert list(res.comparables.index) == ["c0", "c1", "c2"]
+
+    def test_two_in_the_same_building_are_not(self):
+        cands = _candidates(
+            [0.0, 0.0, 100.0, 200.0, 300.0, 900.0],
+            same=[True, True, False, False, False, False],
+        )
+        res = rem.select_comparables(cands, initial_radius=500.0)
+        assert res.basis == "radius"
+        assert res.radius == 500.0
+        # The two of the same building count among the five in the radius.
+        assert list(res.comparables.index) == ["c0", "c1", "c2", "c3", "c4"]
+
+    def test_threshold_of_the_same_building_is_a_parameter(self):
+        cands = _candidates([0.0, 0.0, 100.0], same=[True, True, False])
+        res = rem.select_comparables(cands, initial_radius=500.0, min_same_building=2)
+        assert res.basis == "same_building" and res.n_comparables == 2
+
+    def test_radius_is_the_initial_one_when_enough_at_once(self):
+        cands = _candidates([100.0, 200.0, 300.0, 400.0, 500.0, 2000.0])
+        res = rem.select_comparables(cands, initial_radius=500.0)
+        assert res.basis == "radius"
+        assert res.radius == 500.0
+        assert res.n_comparables == 5
+
+    def test_radius_widens_by_the_multiplier_until_enough(self):
+        cands = _candidates([100.0, 200.0, 700.0, 900.0, 1200.0, 5000.0])
+        res = rem.select_comparables(cands, initial_radius=500.0)
+        # 500 holds 2, 750 holds 3, 1125 holds 4, 1687.5 holds 5.
+        assert res.radius == pytest.approx(1687.5)
+        assert res.n_comparables == 5
+        wider = rem.select_comparables(
+            cands, initial_radius=500.0, radius_multiplier=2.0
+        )
+        # 500, 1000 (4 inside), 2000 (5 inside).
+        assert wider.radius == pytest.approx(2000.0)
+
+    def test_insufficient_at_the_largest_radius(self):
+        cands = _candidates([100.0, 200.0, 3000.0])
+        res = rem.select_comparables(cands, initial_radius=500.0, max_radius=1000.0)
+        assert res.basis == "insufficient"
+        assert res.radius == 1000.0  # 500, 750, then capped at 1000
+        assert list(res.comparables.index) == ["c0", "c1"]
+        assert res.n_comparables == 2
+
+    def test_without_a_largest_radius_the_search_stops_at_the_last_candidate(self):
+        cands = _candidates([100.0, 5000.0])
+        res = rem.select_comparables(cands, initial_radius=500.0, radius_multiplier=2.0)
+        assert res.basis == "insufficient"
+        assert res.radius == 8000.0  # the first rung that holds every candidate
+        assert res.n_comparables == 2
+
+    def test_min_comparables_is_a_parameter(self):
+        cands = _candidates([100.0, 200.0, 3000.0])
+        res = rem.select_comparables(cands, initial_radius=500.0, min_comparables=2)
+        assert res.basis == "radius" and res.radius == 500.0
+
+    def test_same_building_step_can_be_switched_off(self):
+        cands = _candidates([0.0, 0.0, 0.0], same=[True, True, True])
+        res = rem.select_comparables(
+            cands.drop(columns="same_building"),
+            initial_radius=500.0,
+            same_building=None,
+            min_comparables=3,
+        )
+        assert res.basis == "radius"
+
+    def test_building_flag_column_is_named(self):
+        cands = _candidates([0.0, 0.0, 0.0]).rename(columns={"distance": "metres"})
+        cands["mine"] = True
+        res = rem.select_comparables(
+            cands, initial_radius=500.0, distance="metres", same_building="mine"
+        )
+        assert res.basis == "same_building"
+
+    def test_unknown_distance_keeps_a_listing_out_of_the_radius_only(self):
+        cands = _candidates(
+            [np.nan, np.nan, np.nan, 100.0], same=[True, True, True, False]
+        )
+        assert rem.select_comparables(cands, initial_radius=500.0).n_comparables == 3
+        cands["same_building"] = False
+        res = rem.select_comparables(cands, initial_radius=500.0, min_comparables=2)
+        assert res.basis == "insufficient"
+        assert list(res.comparables.index) == ["c3"]
+
+    def test_no_candidates(self):
+        res = rem.select_comparables(_candidates([]), initial_radius=500.0)
+        assert res.basis == "insufficient" and res.n_comparables == 0
+        assert res.radius == 500.0
+        assert res.comparables.empty
+
+    @given(
+        distance=st.lists(st.floats(0.0, 1.0e4), max_size=30),
+        initial=st.floats(10.0, 1000.0),
+        multiplier=st.floats(1.1, 3.0),
+        minimum=st.integers(1, 6),
+    )
+    def test_the_radius_is_the_first_rung_that_holds_enough(
+        self, distance, initial, multiplier, minimum
+    ):
+        d = np.asarray(distance, dtype=float)
+        res = rem.select_comparables(
+            _candidates(distance),
+            initial_radius=initial,
+            radius_multiplier=multiplier,
+            min_comparables=minimum,
+            max_radius=5.0e3,
+        )
+        rungs = [initial]
+        while rungs[-1] < 5.0e3:
+            rungs.append(min(rungs[-1] * multiplier, 5.0e3))
+        assert res.radius in rungs
+        k = rungs.index(res.radius)
+        inside = int((d <= res.radius).sum())
+        assert res.n_comparables == inside
+        if res.basis == "radius":
+            assert inside >= minimum
+        else:
+            assert res.basis == "insufficient"
+            assert inside < minimum and res.radius == 5.0e3
+        if k > 0:
+            assert int((d <= rungs[k - 1]).sum()) < minimum
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"initial_radius": 0.0}, "initial_radius"),
+            ({"initial_radius": 500.0, "radius_multiplier": 1.0}, "radius_multiplier"),
+            ({"initial_radius": 500.0, "min_comparables": 0}, "min_comparables"),
+            ({"initial_radius": 500.0, "min_same_building": 0}, "min_same_building"),
+            ({"initial_radius": 500.0, "max_radius": 400.0}, "max_radius"),
+            ({"initial_radius": 500.0, "distance": "metres"}, "metres"),
+            ({"initial_radius": 500.0, "same_building": "mine"}, "same_building=None"),
+        ],
+    )
+    def test_structural_errors(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            rem.select_comparables(_candidates([100.0]), **kwargs)
+
+    def test_requires_a_dataframe_and_an_initial_radius(self):
+        with pytest.raises(TypeError, match="DataFrame"):
+            rem.select_comparables([100.0], initial_radius=500.0)
+        with pytest.raises(TypeError):
+            rem.select_comparables(_candidates([100.0]))  # type: ignore[call-arg]
+
+    def test_negative_distance_is_invalid(self):
+        cands = _candidates([-1.0, 100.0, 200.0])
+        with pytest.raises(ValueError, match="distance must be non-negative"):
+            rem.select_comparables(cands, initial_radius=500.0)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            res = rem.select_comparables(cands, initial_radius=500.0)
+        assert list(res.comparables.index) == ["c1", "c2"]
+        with iv.config_context(invalid="nan"):
+            res = rem.select_comparables(cands, initial_radius=500.0)
+        assert res.n_comparables == 2
+
+
+class TestGaussianDistanceWeights:
+    def test_kernel(self):
+        assert rem.gaussian_distance_weights(0.0, 100.0) == 1.0
+        w = rem.gaussian_distance_weights(100.0, 100.0)
+        assert isinstance(w, float)
+        assert w == pytest.approx(np.exp(-0.5))
+
+    def test_nearer_weighs_more(self):
+        w = rem.gaussian_distance_weights([0.0, 1100.0, 4400.0], 2200.0)
+        assert w[0] == pytest.approx(1.0)
+        assert w[0] > w[1] > w[2]
+
+    def test_arrays_broadcast(self):
+        w = rem.gaussian_distance_weights(
+            np.array([0.0, 50.0, 100.0]), np.array([[50.0], [100.0]])
+        )
+        assert w.shape == (2, 3)
+        assert_allclose(w[1], np.exp(-0.5 * np.array([0.0, 0.25, 1.0])))
+
+    def test_series_keeps_labels(self):
+        d = pd.Series([0.0, 200.0], index=["near", "far"])
+        w = rem.gaussian_distance_weights(d, 200.0)
+        assert isinstance(w, pd.Series)
+        assert list(w.index) == ["near", "far"]
+        assert w["far"] == pytest.approx(np.exp(-0.5))
+
+    @given(
+        d=st.floats(0.0, 1.0e5),
+        h=st.floats(1.0, 1.0e4),
+        scale=st.floats(0.01, 100.0),
+    )
+    def test_depends_on_distance_in_bandwidths_only(self, d, h, scale):
+        w = rem.gaussian_distance_weights(d, h)
+        assert 0.0 <= w <= 1.0
+        assert rem.gaussian_distance_weights(d * scale, h * scale) == pytest.approx(
+            w, rel=1e-9, abs=1e-300
+        )
+        assert rem.gaussian_distance_weights(d + h, h) <= w
+
+    @pytest.mark.parametrize(
+        ("distance", "bandwidth", "match"),
+        [
+            (-1.0, 100.0, "distance must be non-negative"),
+            (10.0, 0.0, "bandwidth must be positive"),
+        ],
+    )
+    def test_invalid_inputs(self, distance, bandwidth, match):
+        with pytest.raises(ValueError, match=match):
+            rem.gaussian_distance_weights(distance, bandwidth)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            assert np.isnan(rem.gaussian_distance_weights(distance, bandwidth))
+        with iv.config_context(invalid="nan"):
+            w = rem.gaussian_distance_weights([distance, 10.0], bandwidth)
+        assert np.isnan(w[0])
+
+
+def _near_and_far():
+    """Two expensive comparables next to the subject, four cheap ones far away.
+
+    The plain median is cheap (the far ones are more numerous); weighted by
+    distance it is expensive (the near ones weigh more).
+    """
+    return _candidates(
+        [111.0, 222.0, 3110.0, 3110.0, 3110.0, 3110.0],
+        price=[2.0e6, 2.0e6, 1.0e6, 1.0e6, 1.0e6, 1.0e6],
+        area=[15.0] * 6,
+    )
+
+
+class TestAdaptiveComparableValue:
+    def test_same_building_median(self):
+        cands = _candidates(
+            [0.0, 0.0, 0.0, 50.0, 60.0, 70.0, 80.0, 90.0],
+            same=[True, True, True] + [False] * 5,
+            price=[1.2e6, 1.3e6, 1.4e6] + [3.0e6] * 5,
+        )
+        res = rem.adaptive_comparable_value(cands, 14.0, initial_radius=500.0)
+        assert isinstance(res, rem.AdaptiveComparableResult)
+        assert res.basis == "same_building"
+        assert res.value == 1.3e6
+        assert res.n_comparables == 3
+        assert np.isnan(res.radius)
+        assert list(res.comparables.index) == ["c0", "c1", "c2"]
+
+    def test_is_the_median_value_of_the_selected_comparables(self):
+        rng = np.random.default_rng(7)
+        cands = _candidates(
+            list(rng.uniform(0.0, 3000.0, 12)),
+            price=list(rng.uniform(0.8e6, 2.5e6, 12)),
+            area=list(rng.uniform(10.0, 20.0, 12)),
+        )
+        res = rem.adaptive_comparable_value(
+            cands, 16.0, initial_radius=500.0, area_elasticity=0.4
+        )
+        chosen = rem.select_comparables(cands, initial_radius=500.0)
+        direct = rem.comparable_median_value(
+            chosen.comparables, 16.0, area_elasticity=0.4
+        )
+        assert res.basis == chosen.basis == "radius"
+        assert res.radius == chosen.radius
+        assert res.value == pytest.approx(direct.value)
+        assert res.jackknife_shift == pytest.approx(direct.jackknife_shift)
+        assert res.stable == direct.stable
+
+    def test_distance_weighting_moves_the_value_to_the_near_comparables(self):
+        kwargs = {"initial_radius": 3336.0, "max_radius": 5560.0}
+        plain = rem.adaptive_comparable_value(_near_and_far(), 15.0, **kwargs)
+        weighted = rem.adaptive_comparable_value(
+            _near_and_far(), 15.0, distance_weighting=True, **kwargs
+        )
+        assert plain.basis == weighted.basis == "radius"
+        assert plain.value == pytest.approx(1.0e6)
+        assert weighted.value == pytest.approx(2.0e6)
+        # h = radius / 2 by default.
+        expected = rem.gaussian_distance_weights(
+            _near_and_far()["distance"], 3336.0 / 2.0
+        )
+        assert_allclose(weighted.comparables["weight"], expected)
+        assert (plain.comparables["weight"] == 1.0).all()
+
+    def test_bandwidth_ratio_is_a_parameter(self):
+        # A very wide kernel weighs everything alike: back to the plain median.
+        res = rem.adaptive_comparable_value(
+            _near_and_far(),
+            15.0,
+            initial_radius=3336.0,
+            distance_weighting=True,
+            bandwidth_ratio=1.0e3,
+        )
+        assert res.value == pytest.approx(1.0e6)
+
+    def test_same_building_is_never_weighted(self):
+        cands = _near_and_far()
+        cands["same_building"] = True
+        res = rem.adaptive_comparable_value(
+            cands, 15.0, initial_radius=3336.0, distance_weighting=True
+        )
+        assert res.basis == "same_building"
+        assert res.value == pytest.approx(1.0e6)
+
+    def test_insufficient_values_what_was_found(self):
+        cands = _candidates([100.0, 200.0, 9000.0], price=[1.0e6, 1.2e6, 5.0e6])
+        res = rem.adaptive_comparable_value(
+            cands, 14.0, initial_radius=500.0, max_radius=1000.0
+        )
+        assert res.basis == "insufficient"
+        assert res.n_comparables == 2
+        assert res.value == 1.0e6
+
+    def test_nothing_found_gives_nan(self):
+        res = rem.adaptive_comparable_value(
+            _candidates([9000.0]), 14.0, initial_radius=500.0, max_radius=1000.0
+        )
+        assert res.basis == "insufficient" and res.n_comparables == 0
+        assert np.isnan(res.value) and np.isnan(res.jackknife_shift)
+        assert res.stable is False
+
+    def test_zero_elasticity_needs_no_areas(self):
+        # Whole-unit prices (a rent per space): the areas play no part.
+        cands = _candidates(
+            [10.0, 20.0, 30.0, 40.0, 50.0], area=[np.nan, 12.0, np.nan, 20.0, np.nan]
+        )
+        res = rem.adaptive_comparable_value(
+            cands, np.nan, initial_radius=500.0, area_elasticity=0.0
+        )
+        assert res.n_comparables == 5
+        assert res.value == 1.02e6
+        with_areas = rem.adaptive_comparable_value(cands, 15.0, initial_radius=500.0)
+        # With an elasticity the listings without an area cannot be compared.
+        assert with_areas.n_comparables == 2
+
+    def test_vectorised_and_labelled_area(self):
+        cands = _candidates([10.0, 20.0, 30.0, 40.0, 50.0], price=[1.4e6] * 5)
+        res = rem.adaptive_comparable_value(
+            cands, np.array([7.0, 28.0]), initial_radius=500.0
+        )
+        assert_allclose(res.value, [0.7e6, 2.8e6])
+        subject = pd.Series([7.0, 28.0], index=["small", "large"])
+        res = rem.adaptive_comparable_value(cands, subject, initial_radius=500.0)
+        assert list(res.value.index) == ["small", "large"]
+
+    def test_non_positive_price_is_invalid(self):
+        cands = _candidates([10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+        cands.loc["c0", "price"] = 0.0
+        with pytest.raises(ValueError, match="price and area must be positive"):
+            rem.adaptive_comparable_value(cands, 14.0, initial_radius=500.0)
+        with iv.config_context(invalid="nan"):
+            res = rem.adaptive_comparable_value(cands, 14.0, initial_radius=500.0)
+        assert "c0" not in res.comparables.index
+        assert res.n_comparables == 5
+
+    def test_structural_errors(self):
+        with pytest.raises(ValueError, match="price"):
+            rem.adaptive_comparable_value(
+                _candidates([1.0]).drop(columns="price"), 14.0, initial_radius=500.0
+            )
+        with pytest.raises(ValueError, match="bandwidth_ratio"):
+            rem.adaptive_comparable_value(
+                _candidates([1.0]),
+                14.0,
+                initial_radius=500.0,
+                distance_weighting=True,
+                bandwidth_ratio=0.0,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Backtest: value each removed listing from the listings live at the time
+# ---------------------------------------------------------------------------
+def _listing(
+    price,
+    *,
+    building="1 Main Street",
+    x=0.0,
+    y=0.0,
+    area=15.0,
+    start="2026-09-01",
+    end="2026-09-20",
+    removed=False,
+):
+    return {
+        "price": price,
+        "area": area,
+        "building": building,
+        "x": x,
+        "y": y,
+        "start": pd.Timestamp(start),
+        "end": pd.Timestamp(end),
+        "removed": removed,
+    }
+
+
+def _backtest(rows, **kwargs):
+    kwargs.setdefault("initial_radius", 500.0)
+    kwargs.setdefault("max_radius", 5000.0)
+    kwargs.setdefault("area_elasticity", 0.0)
+    return rem.comparable_backtest(pd.DataFrame(rows), **kwargs)
+
+
+class TestComparableBacktest:
+    def test_three_in_the_same_building(self):
+        rows = [
+            _listing(10_000, removed=True),
+            _listing(12_000),
+            _listing(12_001),
+            _listing(12_002),
+        ]
+        res = _backtest(rows)
+        assert isinstance(res, rem.ComparableBacktestResult)
+        est = res.estimates
+        assert list(est.index) == [0]
+        assert est.loc[0, "basis"] == "same_building"
+        assert est.loc[0, "actual"] == 10_000
+        # The median of the others, without the listing itself.
+        assert est.loc[0, "estimate"] == 12_001
+
+    def test_the_future_is_not_seen(self):
+        rows = [
+            _listing(10_000, end="2026-09-10", removed=True),
+            *[
+                _listing(50_000 + i, start="2026-10-01", end="2026-10-20")
+                for i in range(3)
+            ],
+            *[_listing(11_000 + i) for i in range(3)],
+        ]
+        est = _backtest(rows).estimates
+        assert est.loc[0, "basis"] == "same_building"
+        assert est.loc[0, "estimate"] == 11_001
+
+    def test_a_listing_still_live_has_no_end(self):
+        rows = [_listing(10_000, removed=True)] + [
+            {**_listing(11_000 + i), "end": pd.NaT} for i in range(3)
+        ]
+        assert _backtest(rows).estimates.loc[0, "estimate"] == 11_001
+
+    def test_a_relisting_of_the_same_unit_is_left_out(self):
+        rows = [
+            _listing(10_000, removed=True),
+            _listing(10_000),
+            *[_listing(20_000 + i) for i in range(3)],
+        ]
+        assert _backtest(rows).estimates.loc[0, "estimate"] == 20_001
+        kept = _backtest(rows, exclude_relistings=False).estimates
+        assert kept.loc[0, "estimate"] == 20_000
+
+    def test_radius_when_the_building_has_too_few(self):
+        rows = [_listing(10_000, building="1 High Street", removed=True)] + [
+            _listing(15_000 + i, building=f"{i + 3} High Street", x=60.0 * i)
+            for i in range(5)
+        ]
+        est = _backtest(rows).estimates
+        assert est.loc[0, "basis"] == "radius"
+        assert est.loc[0, "estimate"] == 15_002
+        assert est.loc[0, "radius"] == 500.0
+        assert est.loc[0, "n_comparables"] == 5
+
+    @pytest.mark.parametrize(
+        ("elasticity", "expected"),
+        [
+            # Whole-unit prices: the area does not matter.
+            (0.0, 12_000.0),
+            # Proportional to area: 100,000 per square metre times 15.
+            (1.0, 1_500_000.0),
+        ],
+    )
+    def test_the_elasticity_sets_the_basis_of_comparison(self, elasticity, expected):
+        if elasticity == 0.0:
+            rows = [_listing(9_000, removed=True)] + [
+                _listing(12_000, area=s) for s in (12.0, 15.0, 18.0)
+            ]
+        else:
+            rows = [_listing(1_400_000, removed=True)] + [
+                _listing(100_000 * s, area=s) for s in (12.0, 15.0, 18.0)
+            ]
+        est = _backtest(rows, area_elasticity=elasticity).estimates
+        assert est.loc[0, "estimate"] == pytest.approx(expected)
+
+    def test_distance_weighting_moves_the_estimate_to_the_near_listings(self):
+        rows = [_listing(2_000_000, building="b0", removed=True)]
+        rows += [_listing(2_000_000, building=f"b{k}", y=111.0 * k) for k in (1, 2)]
+        rows += [_listing(1_000_000, building=f"b{k}", y=3110.0) for k in range(3, 7)]
+        kwargs = {"initial_radius": 3336.0, "max_radius": 5560.0}
+        plain = _backtest(rows, **kwargs).estimates
+        weighted = _backtest(rows, distance_weighting=True, **kwargs).estimates
+        assert plain.loc[0, "basis"] == weighted.loc[0, "basis"] == "radius"
+        assert plain.loc[0, "estimate"] == pytest.approx(1_000_000)
+        assert weighted.loc[0, "estimate"] == pytest.approx(2_000_000)
+
+    def test_hit_share_by_basis(self):
+        same = [_listing(100.0 + i, building="A", removed=True) for i in range(4)]
+        # Six removed listings in six buildings 10 m apart, priced 100 to 150.
+        spread = [
+            _listing(
+                100.0 + 10.0 * i, building=f"B{i}", x=1000.0 + 10.0 * i, removed=True
+            )
+            for i in range(6)
+        ]
+        # Two far away find only each other; one finds nothing at all.
+        pair = [
+            _listing(p, building=f"C{i}", x=1.0e5 + 10.0 * i, removed=True)
+            for i, p in enumerate([500.0, 600.0])
+        ]
+        lonely = [_listing(500.0, building="D", x=1.0e7, removed=True)]
+        res = _backtest(same + spread + pair + lonely, tolerance=0.05, max_radius=600.0)
+        est = res.estimates
+        assert list(res.hit_share.index) == ["same_building", "radius", "insufficient"]
+        within = (est["estimate"] / est["actual"] - 1.0).abs().le(0.05)
+        expected = within.groupby(est["basis"]).mean()
+        assert_allclose(res.hit_share[expected.index], expected)
+        assert res.n_estimates.to_dict() == {
+            "same_building": 4,
+            "radius": 6,
+            "insufficient": 2,
+        }
+        assert res.hit_share["insufficient"] == 0.0
+        assert res.tolerance == 0.05
+        assert est["within_tolerance"].dtype == bool
+        # The lonely listing found nothing: no estimate, not a miss.
+        assert 12 not in est.index
+        assert res.n_unvalued == 1
+
+    def test_a_basis_without_estimates_has_no_hit_share(self):
+        rows = [_listing(10_000, removed=True)] + [
+            _listing(11_000 + i) for i in range(3)
+        ]
+        res = _backtest(rows)
+        assert res.n_estimates["radius"] == 0
+        assert np.isnan(res.hit_share["radius"])
+
+    def test_identity_with_the_valuation_of_one_listing(self):
+        rng = np.random.default_rng(11)
+        n = 15
+        rows = [
+            _listing(
+                float(rng.uniform(1.0e6, 2.0e6)),
+                building=f"b{rng.integers(0, 4)}",
+                x=float(rng.uniform(0.0, 2000.0)),
+                y=float(rng.uniform(0.0, 2000.0)),
+                area=float(rng.uniform(10.0, 20.0)),
+                removed=bool(i % 3 == 0),
+            )
+            for i in range(n)
+        ]
+        frame = pd.DataFrame(rows)
+        kwargs = {"initial_radius": 300.0, "area_elasticity": 0.4}
+        res = rem.comparable_backtest(frame, **kwargs)
+        for i in res.estimates.index:
+            others = frame.drop(index=i)
+            cands = pd.DataFrame(
+                {
+                    "price": others["price"],
+                    "area": others["area"],
+                    "distance": np.hypot(
+                        others["x"] - frame.loc[i, "x"], others["y"] - frame.loc[i, "y"]
+                    ),
+                    "same_building": others["building"] == frame.loc[i, "building"],
+                }
+            )
+            one = rem.adaptive_comparable_value(cands, frame.loc[i, "area"], **kwargs)
+            assert res.estimates.loc[i, "basis"] == one.basis
+            assert res.estimates.loc[i, "estimate"] == pytest.approx(one.value)
+
+    def test_geographic_coordinates(self):
+        # 0.001 degree of latitude is about 111.2 metres.
+        rows = [
+            {**_listing(10_000, building="b0", removed=True), "lat": 55.7, "lon": 37.6}
+        ] + [
+            {**_listing(20_000, building=f"b{k}"), "lat": 55.701, "lon": 37.6}
+            for k in range(1, 6)
+        ]
+        kwargs = {"coordinates": ("lat", "lon"), "geographic": True}
+        near = _backtest(rows, initial_radius=112.0, max_radius=112.0, **kwargs)
+        assert near.estimates.loc[0, "basis"] == "radius"
+        far = _backtest(rows, initial_radius=110.0, max_radius=110.0, **kwargs)
+        assert far.estimates.empty and far.n_unvalued == 1
+
+    def test_area_tolerance(self):
+        rows = [_listing(10_000, removed=True)] + [
+            _listing(p, area=s)
+            for p, s in [(11_000, 14.0), (12_000, 16.0), (13_000, 30.0), (14_000, 15.0)]
+        ]
+        assert _backtest(rows).estimates.loc[0, "n_comparables"] == 4
+        narrow = _backtest(rows, area_tolerance=0.4).estimates
+        assert narrow.loc[0, "n_comparables"] == 3
+        assert narrow.loc[0, "estimate"] == 12_000
+
+    def test_labels_and_buildings_are_optional(self):
+        rows = [_listing(10_000, removed=True)] + [
+            _listing(11_000 + i) for i in range(5)
+        ]
+        frame = pd.DataFrame(rows, index=[f"L{i}" for i in range(6)]).drop(
+            columns="building"
+        )
+        est = rem.comparable_backtest(
+            frame, initial_radius=500.0, building=None, area_elasticity=0.0
+        ).estimates
+        assert list(est.index) == ["L0"]
+        assert est.loc["L0", "basis"] == "radius"
+
+    def test_structural_errors(self):
+        frame = pd.DataFrame([_listing(10_000, removed=True), _listing(11_000)])
+        with pytest.raises(TypeError, match="DataFrame"):
+            rem.comparable_backtest([1.0], initial_radius=500.0)
+        with pytest.raises(ValueError, match="'start'"):
+            rem.comparable_backtest(frame.drop(columns="start"), initial_radius=500.0)
+        with pytest.raises(ValueError, match="end time"):
+            rem.comparable_backtest(frame.assign(end=pd.NaT), initial_radius=500.0)
+        with pytest.raises(ValueError, match="coordinates"):
+            rem.comparable_backtest(frame, initial_radius=500.0, coordinates=("x",))
+        with pytest.raises(ValueError, match="tolerance"):
+            rem.comparable_backtest(frame, initial_radius=500.0, tolerance=-0.1)
+
+    def test_non_positive_price_is_invalid(self):
+        rows = [_listing(10_000, removed=True), _listing(0.0)] + [
+            _listing(11_000 + i) for i in range(3)
+        ]
+        with pytest.raises(ValueError, match="price"):
+            _backtest(rows)
+        with iv.config_context(invalid="nan"):
+            est = _backtest(rows).estimates
+        assert est.loc[0, "estimate"] == 11_001
