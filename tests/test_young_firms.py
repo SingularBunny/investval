@@ -528,7 +528,7 @@ class TestRevenueDrivenModel:
             100.0, growth, margins, 0.3, 0.1, 0.03, sales_to_capital=2.0, stable_roc=0.1
         )
         assert list(out.projection.index) == list(range(2011, 2021))
-        with pytest.raises(ValueError, match="index"):
+        with pytest.raises(ValueError, match="must have the same labels"):
             fcff_revenue_driven(
                 100.0,
                 growth,
@@ -937,3 +937,113 @@ class TestVentureCapital:
         with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
             res = venture_capital_method(100.0, -1.2, 3, 10.0)
         assert math.isnan(res.pre_money_value)
+
+
+# ---------------------------------------------------------------------------
+# Regressions found by the independent review (R8)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRegressions:
+    def test_per_year_series_matched_by_label(self):
+        # With revenue growth a plain list, two per-year Series in different
+        # orders were paired by position (value -59.37 instead of 1542.98).
+        years = pd.Index(range(2011, 2021), name="year")
+        margins = pd.Series(
+            transition_path(-0.6928, 0.10, 10, gap_closed=1 / 3), index=years
+        )
+        rates = pd.Series(TESLA_COST_OF_CAPITAL, index=years)
+        args = (117.0, TESLA_GROWTH)
+        kwargs = {"sales_to_capital": 2.0, "nol": 141.0, "stable_roc": 0.10}
+        in_order = fcff_revenue_driven(*args, margins, 0.40, rates, 0.035, **kwargs)
+        reordered = fcff_revenue_driven(
+            *args, margins[::-1], 0.40, rates, 0.035, **kwargs
+        )
+        assert reordered.value == pytest.approx(in_order.value, rel=1e-12)
+        assert list(reordered.projection.index) == list(years)
+        # A permutation of revenue_growth's own labels is matched as well.
+        growth = pd.Series(TESLA_GROWTH, index=years)
+        shuffled = fcff_revenue_driven(
+            117.0, growth, margins, 0.40, rates[::-1], 0.035, **kwargs
+        )
+        assert shuffled.value == pytest.approx(in_order.value, rel=1e-12)
+
+    def test_one_warning_naming_the_input(self):
+        cases = [
+            ({"stable_roc": 0.0}, "stable_roc must be positive"),
+            (
+                {"stable_cost_of_capital": 0.03},
+                "stable_cost_of_capital must be greater than stable_growth",
+            ),
+            ({"stable_tax_rate": 1.5}, "stable_tax_rate must be between 0 and 1"),
+        ]
+        for overrides, message in cases:
+            with (
+                iv.config_context(invalid="warn"),
+                pytest.warns(InvalidInputWarning) as record,
+            ):
+                res = tesla(**overrides)
+            assert [str(w.message) for w in record] == [message]
+            assert math.isnan(res.value)
+        # A tax rate given for every year is reported once, not again as the
+        # stable tax rate the user did not give.
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            fcff_revenue_driven(
+                100.0,
+                [0.3, 0.2],
+                0.1,
+                1.5,
+                0.1,
+                0.03,
+                sales_to_capital=2.0,
+                stable_roc=0.1,
+            )
+        assert len(record) == 1 and "tax_rate" in str(record[0].message)
+        rates = [*TESLA_COST_OF_CAPITAL[:9], -1.5]
+        with pytest.raises(ValueError, match="cost_of_capital must be greater than -1"):
+            fcff_revenue_driven(
+                117.0,
+                TESLA_GROWTH,
+                0.1,
+                0.4,
+                rates,
+                0.035,
+                sales_to_capital=2.0,
+                stable_roc=0.1,
+            )
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            fcff_revenue_driven(
+                117.0,
+                TESLA_GROWTH,
+                0.1,
+                0.4,
+                rates,
+                0.035,
+                sales_to_capital=2.0,
+                stable_roc=0.1,
+            )
+        assert len(record) == 1
+
+    def test_missing_inputs_propagate_silently(self):
+        res = tesla(probability_of_failure=float("nan"))
+        assert math.isnan(res.value_of_operating_assets)
+        assert math.isnan(tesla(shares_outstanding=float("nan")).value_per_share)
+        out = failure_probability("All firms", [1, np.nan])
+        assert out[0] == pytest.approx(0.1876) and np.isnan(out[1])
+        na = pd.Series([4, None], dtype="Int64")
+        assert np.isnan(failure_probability("All firms", na).iloc[1])
+
+    def test_rescale_growth_path_missing_and_infinite_years(self):
+        assert np.isnan(rescale_growth_path([0.5, np.nan, 0.2], 0.3)).all()
+        assert np.isnan(rescale_growth_path([0.5, 0.3], float("nan"))).all()
+        with pytest.raises(ValueError, match="finite"):
+            rescale_growth_path([np.inf, 0.3], 0.1)
+        # Close to -100 % the root touches k * max(growth) = -1: no warning.
+        path = rescale_growth_path([0.5, 0.3, 0.2], -0.999999)
+        assert path[0] == pytest.approx(-1.0, abs=1e-9)

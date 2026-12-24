@@ -1673,3 +1673,119 @@ def test_invalid_input_policies(call, match, field):
         pytest.warns(InvalidInputWarning, match=match),
     ):
         assert np.isnan(value(call()))
+
+
+# ---------------------------------------------------------------------------
+# Regressions found by the independent review (R8)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRegressions:
+    def test_staged_series_matched_by_label(self):
+        years = pd.Index(range(2012, 2017), name="year")
+        kwargs = {"stable_growth": 0.02, "terminal_cash_flow": 175.0}
+        betas = pd.Series([2.0, 1.0, 1.0, 1.0, 1.0], index=years)
+        rhos = pd.Series(STAGED_CORRELATIONS, index=years)
+        in_order = private_firm_staged(
+            list(STAGED_CASH_FLOWS), betas, rhos, 0.04, 0.05, **kwargs
+        )
+        # With the cash flows a plain list, a reordered beta Series was paired
+        # with the correlations by position.
+        reordered = private_firm_staged(
+            list(STAGED_CASH_FLOWS), betas[::-1], rhos, 0.04, 0.05, **kwargs
+        )
+        assert reordered.value == pytest.approx(in_order.value, rel=1e-12)
+        assert list(reordered.projection.index) == list(years)
+        # Labels that are not the same years raise instead of giving nan.
+        with pytest.raises(ValueError, match="same labels"):
+            private_firm_staged(
+                pd.Series(STAGED_CASH_FLOWS, index=years),
+                1.0,
+                pd.Series(STAGED_CORRELATIONS),
+                0.04,
+                0.05,
+                **kwargs,
+            )
+
+    def test_tax_rate_is_checked(self):
+        with pytest.raises(ValueError, match="tax_rate must be between 0 and 1"):
+            private_firm_finite_life(319.62, 1.5, 0.02, 12, 0.15)
+        with pytest.raises(ValueError, match="tax_rate must be between 0 and 1"):
+            private_firm_going_concern(
+                1500.0,
+                1.5,
+                0.18,
+                5,
+                5,
+                0.115,
+                0.03,
+                reinvestment_rate=0.9,
+                stable_roc=0.12,
+            )
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            res = private_firm_cost_of_capital(
+                1.21, 0.2208, [0.40, 1.5], 0.035, 0.05, 0.075
+            )
+        assert [str(w.message) for w in record] == ["tax_rate must be between 0 and 1"]
+        assert np.isfinite(res.cost_of_capital[0]) and np.isnan(res.cost_of_capital[1])
+        assert np.isnan(res.after_tax_cost_of_debt[1])
+
+    def test_cost_of_capital_and_liquidation_value_named(self):
+        with pytest.raises(ValueError, match="cost_of_capital must be greater than -1"):
+            private_firm_finite_life(319.62, 0.40, 0.02, 12, -1.5)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            res = private_firm_going_concern(
+                1500.0,
+                0.40,
+                0.18,
+                5,
+                5,
+                -1.5,
+                0.03,
+                reinvestment_rate=0.9,
+                stable_roc=0.12,
+            )
+        assert [str(w.message) for w in record] == [
+            "cost_of_capital must be greater than -1"
+        ]
+        assert np.isnan(res.value)
+        with pytest.raises(ValueError, match="liquidation_value must be finite"):
+            private_firm_finite_life(
+                319.62, 0.40, 0.02, 12, 0.15, liquidation_value=np.inf
+            )
+
+    def test_put_discount_warns_once(self):
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            out = illiquidity_discount_put([0.3, -1.0], 2.0, 0.035)
+        assert [str(w.message) for w in record] == ["volatility must be non-negative"]
+        assert out[0] == pytest.approx(0.1307, abs=5e-5) and np.isnan(out[1])
+        labelled = illiquidity_discount_put(
+            pd.Series([0.3, 0.4], index=["a", "b"]),
+            pd.Series([1.0, 2.0], index=["b", "a"]),
+            0.035,
+        )
+        assert labelled["a"] == pytest.approx(
+            black_scholes_put(1.0, 1.0, 2.0, 0.3, 0.035)
+        )
+
+    def test_missing_firm_value_propagates(self):
+        res = consistent_cost_of_capital(
+            lambda rate: float("nan"),
+            400.0,
+            1.0,
+            0.40,
+            0.04,
+            0.05,
+            0.06,
+            debt_to_equity=0.5,
+        )
+        assert np.isnan(res.cost_of_capital) and np.isnan(res.firm_value)

@@ -199,7 +199,12 @@ The equity is worth EUR 55.53 a share against a price of EUR 48.06 in June
 smooth because the bank only reinvests what its asset growth needs. The
 book computes net income on the regulatory capital of the same year; pass
 ``roe_basis="beginning"`` to apply the ROE to the capital at the start of
-the year, the usual definition.
+the year, the usual definition. The choice matters for the book's own
+principle that growth creates value only when the return exceeds the cost
+of equity: on beginning capital, an ROE equal to the cost of equity is worth
+exactly today's regulatory capital whatever the growth, while on same-year
+capital the equity added each year earns a full year's return at once and
+growth adds value even then.
 
 The approach rests on one condition: retained earnings count as
 reinvestment only if the bank actually grows. A bank whose capital ratio

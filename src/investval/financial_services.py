@@ -64,11 +64,14 @@ import pandas as pd
 from ._results import Result
 from ._typing import FloatLike
 from ._validation import (
+    align_pandas,
     apply_mask,
     as_1d,
     check_option,
+    combine_masks,
     domain_check,
     finalize,
+    is_pandas,
     prepare,
 )
 from .dcf import DCFResult, discount_cash_flows
@@ -375,19 +378,37 @@ def _per_year(value: Any, n: int, name: str) -> np.ndarray:
     return values
 
 
+def _align_years(**inputs: Any) -> tuple[dict[str, Any], pd.Index | None]:
+    """Align the per-year Series among ``inputs`` on their labels.
+
+    Series are aligned with :func:`investval._validation.align_pandas`, as
+    pandas arithmetic does (the same labels in another order are matched,
+    never paired by position). Series whose labels differ, not only in
+    order, describe different years: a structural error. Returns the
+    inputs and the labels of the years (``None`` without a Series).
+    """
+    aligned = dict(zip(inputs, align_pandas(*inputs.values()), strict=True))
+    series = [name for name, value in inputs.items() if isinstance(value, pd.Series)]
+    if any(len(aligned[name]) != len(inputs[name]) for name in series):
+        labels = "; ".join(f"{name} {list(inputs[name].index)}" for name in series)
+        raise ValueError(f"the per-year Series must have the same labels; got {labels}")
+    index = aligned[series[0]].index if series else None
+    return aligned, index
+
+
+def _check_rates(rates: np.ndarray, name: str) -> np.ndarray:
+    """Report per-year discount rates not above -1; ``nan`` in their place."""
+    bad = rates <= -1.0
+    if domain_check(bool(np.any(bad)), f"{name} must be greater than -1") is None:
+        return rates
+    return np.where(bad, np.nan, rates)
+
+
 def _phase_in(start: float, end: float, n: int) -> np.ndarray:
     """Equal steps from ``start`` to ``end``, reached in year ``n``."""
     if n == 0:
         return np.empty(0)
     return np.asarray(transition_path(start, end, n), dtype=np.float64)
-
-
-def _year_index(*values: Any) -> pd.Index | None:
-    """Index of the first per-year Series among ``values``."""
-    for value in values:
-        if isinstance(value, pd.Series):
-            return value.index
-    return None
 
 
 def _stable_cost(cost_of_equity: Any, rates: np.ndarray, stable: Any) -> float:
@@ -757,8 +778,18 @@ def loan_portfolio_value(
     248.4
     """
     i, face, n, r = prepare(interest_income, loans, maturity, discount_rate)
-    mask = domain_check(n < 0.0, "maturity must be non-negative")
-    result = annuity_present_value(i, r, n) + present_value(face, r, n)
+    bad_rate = r <= -1.0
+    mask = combine_masks(
+        domain_check(n < 0.0, "maturity must be non-negative"),
+        domain_check(bad_rate, "discount_rate must be greater than -1"),
+    )
+    if mask is not None:
+        # Invalid rates are already reported; pass them on as missing so the
+        # discounting functions do not report them again.
+        r = r.mask(bad_rate) if is_pandas(r) else np.where(bad_rate, np.nan, r)
+    # Huge rates or maturities overflow (1 + r)^n to inf: the limits are right.
+    with np.errstate(over="ignore"):
+        result = annuity_present_value(i, r, n) + present_value(face, r, n)
     return finalize(apply_mask(result, mask))
 
 
@@ -1137,10 +1168,14 @@ def excess_return_n_stage(
     roe : array_like or pandas.Series
         Return on beginning book equity in each forecast year; a Series
         index (for example calendar years) labels the projection.
-    payout_ratio : float or array_like
+    payout_ratio : float, array_like or pandas.Series
         Payout ratio of each forecast year.
-    cost_of_equity : float or array_like
-        Cost of equity of each forecast year (compounded year by year).
+    cost_of_equity : float, array_like or pandas.Series
+        Cost of equity of each forecast year (compounded year by year); must
+        be greater than -1. Per-year Series among ``roe``, ``payout_ratio``
+        and ``cost_of_equity`` are aligned on their labels as in pandas
+        arithmetic (never paired by position) and label the projection;
+        Series with different labels raise ``ValueError``.
     stable_growth : float
         Growth rate of book equity and excess returns after the forecast;
         must be below the stable cost of equity.
@@ -1161,9 +1196,10 @@ def excess_return_n_stage(
     Raises
     ------
     ValueError
-        If a per-year input has the wrong length, ``stable_cost_of_equity``
-        is missing without forecast years, or (``invalid`` option
-        ``"raise"``) the stable cost of equity is not above the stable
+        If a per-year input has the wrong length or other labels than the
+        forecast years, ``stable_cost_of_equity`` is missing without
+        forecast years, or (``invalid`` option ``"raise"``) a cost of equity
+        is not above -1 or the stable cost of equity is not above the stable
         growth rate.
     TypeError
         If a scalar input is an array.
@@ -1198,13 +1234,18 @@ def excess_return_n_stage(
     (16.125, 125.1)
     """
     bv0 = _scalar(base_book_equity, "base_book_equity")
-    returns, index = as_1d(roe, "roe")
+    years, index = _align_years(
+        roe=roe, payout_ratio=payout_ratio, cost_of_equity=cost_of_equity
+    )
+    returns, _ = as_1d(years["roe"], "roe")
     n = returns.size
-    payout = _per_year(payout_ratio, n, "payout_ratio")
-    ke = _per_year(cost_of_equity, n, "cost_of_equity")
+    payout = _per_year(years["payout_ratio"], n, "payout_ratio")
+    ke = _check_rates(
+        _per_year(years["cost_of_equity"], n, "cost_of_equity"), "cost_of_equity"
+    )
     gn = _scalar(stable_growth, "stable_growth")
     roe_st = _scalar(stable_roe, "stable_roe")
-    ke_st = _stable_cost(cost_of_equity, ke, stable_cost_of_equity)
+    ke_st = _stable_cost(years["cost_of_equity"], ke, stable_cost_of_equity)
     ending = bv0 * np.cumprod(1.0 + returns * (1.0 - payout))
     beginning = np.concatenate(([bv0], ending))[:-1]
     net_income = returns * beginning
@@ -1347,6 +1388,8 @@ def excess_return_two_stage(
     n = _count(n_years, "n_years")
     r = _scalar(roe, "roe")
     ke = _scalar(cost_of_equity, "cost_of_equity")
+    # Without a stable cost of equity the model uses the first stage's, as
+    # excess_return_n_stage does (which reports an invalid one only once).
     return excess_return_n_stage(
         base_book_equity,
         np.full(n, r),
@@ -1354,9 +1397,7 @@ def excess_return_two_stage(
         ke,
         stable_growth,
         stable_roe=stable_roe,
-        stable_cost_of_equity=(
-            ke if stable_cost_of_equity is None else stable_cost_of_equity
-        ),
+        stable_cost_of_equity=stable_cost_of_equity,
     )
 
 
@@ -1414,7 +1455,11 @@ def fcfe_regulatory_capital(
         reached in year *n*, approached in equal steps from ``base_roe``
         when that is given.
     cost_of_equity : float or array_like
-        Cost of equity in each forecast year.
+        Cost of equity in each forecast year; must be greater than -1.
+        Per-year Series among ``asset_growth``, ``capital_ratio``, ``roe``
+        and ``cost_of_equity`` are aligned on their labels as in pandas
+        arithmetic (never paired by position) and label the projection;
+        Series with different labels raise ``ValueError``.
     stable_growth : float
         Growth rate after year *n*; must be below the stable cost of
         equity.
@@ -1433,21 +1478,25 @@ def fcfe_regulatory_capital(
         Regulatory capital the return on equity applies to: that of the
         same year, as in the book's illustration, or that of the previous
         year (the usual definition of ROE, net income over beginning
-        equity).
+        equity). See the notes for what the choice implies.
 
     Returns
     -------
     RegulatoryCapitalFCFEResult
         Value of equity, its components and the year-by-year projection of
-        assets, regulatory capital, net income and FCFE.
+        assets, regulatory capital, net income and FCFE. Under the ``"warn"``
+        and ``"nan"`` options an invalid capital ratio is treated as missing:
+        the capital, net income and FCFE that depend on it, and the value,
+        are ``nan``.
 
     Raises
     ------
     ValueError
-        If ``roe_basis`` is unknown, a per-year input has the wrong length,
-        ``base_roe`` is given with a per-year ``roe``, or (``invalid``
-        option ``"raise"``) a capital ratio is outside (0, 1] or the stable
-        cost of equity is not above the stable growth rate.
+        If ``roe_basis`` is unknown, a per-year input has the wrong length
+        or other labels than the forecast years, ``base_roe`` is given with
+        a per-year ``roe``, or (``invalid`` option ``"raise"``) a capital
+        ratio is outside (0, 1], a cost of equity is not above -1 or the
+        stable cost of equity is not above the stable growth rate.
     TypeError
         If ``n_years`` is not an integer or a scalar input is an array.
 
@@ -1467,6 +1516,15 @@ def fcfe_regulatory_capital(
     (0.096 - 0.03)`, gives EUR 40,846 million. A firm that retains earnings
     without growing builds up cash rather than reinvesting: the model
     treats only the equity the asset growth requires as reinvestment.
+
+    With ``roe_basis="ending"`` the equity added in a year earns a full
+    year's return at once, so the return on the equity actually invested is
+    :math:`ROE (1 + g)` (for a constant capital ratio) and growth adds value
+    even when the ROE equals the cost of equity. With
+    ``roe_basis="beginning"`` an ROE equal to the cost of equity in every
+    year, stable growth included, gives a value equal to today's regulatory
+    capital, whatever the growth: the book's principle that growth creates
+    value only when the return exceeds the cost of equity.
 
     References
     ----------
@@ -1511,6 +1569,13 @@ def fcfe_regulatory_capital(
     check_option(roe_basis, "roe_basis", ("ending", "beginning"))
     n = _count(n_years, "n_years")
     assets0 = _scalar(base_assets, "base_assets")
+    years, index = _align_years(
+        asset_growth=asset_growth,
+        capital_ratio=capital_ratio,
+        roe=roe,
+        cost_of_equity=cost_of_equity,
+    )
+    asset_growth, capital_ratio, roe, cost_of_equity = years.values()
     growth = _per_year(asset_growth, n, "asset_growth")
     if _is_scalar_input(capital_ratio):
         target = _scalar(capital_ratio, "capital_ratio")
@@ -1539,15 +1604,23 @@ def fcfe_regulatory_capital(
         if base_roe is not None:
             raise ValueError("base_roe applies only to a scalar roe")
         returns = _per_year(roe, n, "roe")
-    ke = _per_year(cost_of_equity, n, "cost_of_equity")
+    ke = _check_rates(_per_year(cost_of_equity, n, "cost_of_equity"), "cost_of_equity")
     gn = _scalar(stable_growth, "stable_growth")
     roe_st = _scalar(stable_roe, "stable_roe")
     ke_st = _stable_cost(cost_of_equity, ke, stable_cost_of_equity)
     all_ratios = np.concatenate(([ratio0], ratios))
-    ratio_mask = domain_check(
-        bool(np.any((all_ratios <= 0.0) | (all_ratios > 1.0))),
-        "capital_ratio and base_capital_ratio must be in (0, 1]",
-    )
+    bad_ratios = (all_ratios <= 0.0) | (all_ratios > 1.0)
+    if (
+        domain_check(
+            bool(np.any(bad_ratios)),
+            "capital_ratio and base_capital_ratio must be in (0, 1]",
+        )
+        is not None
+    ):
+        # Invalid ratios become missing: the capital, net income and FCFE
+        # that depend on them, and the value, come out as nan.
+        all_ratios = np.where(bad_ratios, np.nan, all_ratios)
+        ratio0, ratios = float(all_ratios[0]), all_ratios[1:]
     assets = assets0 * np.cumprod(1.0 + growth)
     capital = assets * ratios
     capital0 = assets0 * ratio0
@@ -1562,7 +1635,7 @@ def fcfe_regulatory_capital(
     base = _discount_with_terminal(
         flows,
         ke,
-        _year_index(asset_growth, capital_ratio, roe, cost_of_equity),
+        index,
         terminal_fcfe,
         ke_st,
         gn,
@@ -1576,13 +1649,11 @@ def fcfe_regulatory_capital(
             "fcfe": flows,
         },
     )
-    nan = float("nan")
-    invalid = ratio_mask is not None
     return RegulatoryCapitalFCFEResult(
-        value=nan if invalid else base.value,
-        pv_cash_flows=nan if invalid else base.pv_cash_flows,
-        terminal_value=nan if invalid else base.terminal_value,
-        pv_terminal_value=nan if invalid else base.pv_terminal_value,
+        value=base.value,
+        pv_cash_flows=base.pv_cash_flows,
+        terminal_value=base.terminal_value,
+        pv_terminal_value=base.pv_terminal_value,
         projection=base.projection,
         base_regulatory_capital=capital0,
         stable_growth=gn,

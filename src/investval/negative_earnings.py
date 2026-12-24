@@ -67,12 +67,14 @@ References
 
 from __future__ import annotations
 
+import math
 import numbers
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import brentq
 
 from ._typing import FloatLike
 from ._validation import (
@@ -88,7 +90,6 @@ from ._validation import (
 from .cost_of_capital import after_tax_cost_of_debt, capm_cost_of_equity, wacc
 from .dcf import DCFResult, distress_adjusted_value
 from .growth import transition_path
-from .tvm import bond_yield
 from .young_firms import fcff_revenue_driven
 
 __all__ = [
@@ -121,12 +122,6 @@ _DEFAULT_PROBABILITIES = (
     ("B", 0.2938, 0.3868),
     ("CCC", 0.4853, 0.6167),
 )
-
-#: Tolerance on the yield of a bond priced at its risk-free value: within
-#: about 1e-9 of a zero yield :func:`investval.tvm.bond_price` loses
-#: precision, and the yield found by :func:`investval.tvm.bond_yield` with
-#: it (0.001 basis point).
-_YIELD_TOLERANCE = 1e-7
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +187,22 @@ def _per_year(x: Any, n: int, name: str) -> np.ndarray:
             f"got {values.size}"
         )
     return values
+
+
+def _align_years(**inputs: Any) -> dict[str, Any]:
+    """Align the per-year Series among ``inputs`` on their labels.
+
+    Series are aligned with :func:`investval._validation.align_pandas`, as
+    pandas arithmetic does (the same labels in another order are matched,
+    never paired by position). Series whose labels differ, not only in
+    order, describe different years: a structural error.
+    """
+    aligned = dict(zip(inputs, align_pandas(*inputs.values()), strict=True))
+    series = [name for name, value in inputs.items() if isinstance(value, pd.Series)]
+    if any(len(aligned[name]) != len(inputs[name]) for name in series):
+        labels = "; ".join(f"{name} {list(inputs[name].index)}" for name in series)
+        raise ValueError(f"the per-year Series must have the same labels; got {labels}")
+    return aligned
 
 
 def _normalize_rating(rating: str) -> str:
@@ -484,8 +495,8 @@ def normalized_earnings_commodity_price(
         names=("ebit", "revenue", "commodity_price", "normal_commodity_price"),
     )
     mask = combine_masks(
-        domain_check(~(p > 0.0), "commodity_price must be positive"),
-        domain_check(~(pn > 0.0), "normal_commodity_price must be positive"),
+        domain_check(p <= 0.0, "commodity_price must be positive"),
+        domain_check(pn <= 0.0, "normal_commodity_price must be positive"),
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         result = e + r * (pn / p - 1.0)
@@ -623,7 +634,8 @@ def probability_of_distress_from_bond_price(
     cumulative_probability_of_distress : Probability over several years.
     probability_of_distress_from_rating : Historical default rates by
         rating.
-    investval.tvm.bond_yield : The yield the probability is computed from.
+    investval.tvm.bond_yield : The bond's yield *y*; the probability equals
+        :math:`1 - (1 + r_f) / (1 + y)`.
 
     Notes
     -----
@@ -631,6 +643,12 @@ def probability_of_distress_from_bond_price(
     risk is usually higher in the early years; and the price also reflects
     what bondholders recover in default and the liquidity of the bond, so
     the estimate overstates the probability of default proper.
+
+    The equation is solved for :math:`\pi` directly with Brent's method on
+    [0, 1]: the bond's value falls from its risk-free value at
+    :math:`\pi = 0` to zero at :math:`\pi = 1`, so every positive price up
+    to the risk-free value has a solution, including the price of a bond
+    trading at a fraction of a percent of par.
 
     References
     ----------
@@ -664,33 +682,88 @@ def probability_of_distress_from_bond_price(
     )
     inputs = (p, f, c, rf, n)
     mask = combine_masks(
-        domain_check(~((p > 0.0) & (f > 0.0)), "price and face_value must be positive"),
-        domain_check(~(n > 0.0), "n_years must be positive"),
-        domain_check(~(rf > -1.0), "riskfree_rate must be greater than -1"),
+        domain_check((p <= 0.0) | (f <= 0.0), "price and face_value must be positive"),
+        domain_check(n <= 0.0, "n_years must be positive"),
+        domain_check(rf <= -1.0, "riskfree_rate must be greater than -1"),
     )
     arrays = np.broadcast_arrays(*(np.asarray(x, dtype=np.float64) for x in inputs))
     shape = arrays[0].shape
     bad = np.broadcast_to(
         np.asarray(False if mask is None else mask, dtype=bool), shape
     )
-    # Replace invalid elements with harmless values; they are masked at the end.
-    p_a, f_a, c_a, rf_a, n_a = (
-        np.where(bad, safe, a)
-        for a, safe in zip(arrays, (1.0, 1.0, 0.0, 0.0, 1.0), strict=True)
-    )
-    yields = np.asarray(bond_yield(p_a, f_a, c_a, n_a), dtype=np.float64)
-    # A yield below the risk-free rate means a price above the bond's
-    # risk-free value: no probability in [0, 1] solves the equation.
-    above = (yields < rf_a - _YIELD_TOLERANCE) & ~bad
+    result = np.full(shape, np.nan)
+    above = np.zeros(shape, dtype=bool)
+    for idx in np.ndindex(shape):
+        if not bad[idx]:
+            result[idx], above[idx] = _distress_probability(
+                *(float(a[idx]) for a in arrays)
+            )
     domain_check(
         above,
         "price must not exceed the value of the bond at the risk-free rate "
         "(the probability of distress would be negative)",
     )
-    with np.errstate(divide="ignore", invalid="ignore"):
-        result = np.maximum(1.0 - (1.0 + rf_a) / (1.0 + yields), 0.0)
-    result = np.where(bad | above, np.nan, result)
-    return wrap_like(result, *inputs)
+    return wrap_like(np.where(above, np.nan, result), *inputs)
+
+
+def _bond_value_at(
+    probability: float, face: float, coupon: float, riskfree: float, n: float
+) -> float:
+    r"""Expected coupons and principal discounted at the risk-free rate.
+
+    With :math:`q = (1 - \pi) / (1 + r_f)` the bond pays
+    :math:`C q (1 - q^N) / (1 - q) + F q^N`; ``1 - q`` is computed as
+    :math:`(r_f + \pi) / (1 + r_f)`, without cancellation near ``q = 1``.
+    """
+    if probability >= 1.0:
+        return 0.0
+    log_q = math.log1p(-probability) - math.log1p(riskfree)
+    exponent = n * log_q
+    if exponent > 700.0:  # q > 1 (negative rate) over a very long life
+        return math.inf
+    q_n = math.exp(exponent)
+    one_minus_q = (riskfree + probability) / (1.0 + riskfree)
+    if one_minus_q == 0.0:
+        annuity = n
+    else:
+        annuity = math.exp(log_q) * -math.expm1(exponent) / one_minus_q
+    return coupon * face * annuity + face * q_n
+
+
+def _distress_probability(
+    price: float, face: float, coupon: float, riskfree: float, n: float
+) -> tuple[float, bool]:
+    r"""Annual probability of distress solving the bond equation, scalar inputs.
+
+    Returns the probability and whether the price exceeds the bond's value
+    at the risk-free rate (no probability in [0, 1] then solves it). The
+    bond's value falls from its risk-free value at :math:`\pi = 0` to zero
+    at :math:`\pi = 1`, so Brent's method on [0, 1] always brackets the
+    root of a valid price.
+    """
+    if not all(map(math.isfinite, (price, face, coupon, riskfree, n))):
+        return math.nan, False
+
+    def gap(probability: float) -> float:
+        return _bond_value_at(probability, face, coupon, riskfree, n) - price
+
+    risk_free_gap = gap(0.0)
+    if risk_free_gap < -1e-12 * price:
+        return math.nan, True
+    if risk_free_gap <= 0.0:
+        return 0.0, False
+    lo, hi = 0.0, 1.0
+    for _ in range(200):  # bisect past an infinite value (negative rate, long life)
+        if math.isfinite(gap(lo)):
+            break
+        mid = (lo + hi) / 2.0
+        if gap(mid) > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    if gap(hi) == 0.0:
+        return hi, False
+    return float(brentq(gap, lo, hi, xtol=1e-15, maxiter=500)), False
 
 
 def cumulative_probability_of_distress(
@@ -1175,9 +1248,9 @@ def cost_of_capital_path(
     cost_of_debt : float, array_like or pandas.Series
         Pre-tax cost of debt of each year.
     tax_rate : float or array_like
-        Marginal tax rate.
+        Marginal tax rate, between 0 and 1.
     debt_to_capital : float, array_like or pandas.Series
-        Debt over capital at market value, each year.
+        Debt over capital at market value, each year; between 0 and 1.
 
     Returns
     -------
@@ -1186,14 +1259,16 @@ def cost_of_capital_path(
         *n*) with the columns ``debt_to_capital``, ``beta``,
         ``cost_of_equity``, ``cost_of_debt``, ``after_tax_cost_of_debt``,
         ``cost_of_capital`` and ``cumulative_cost_of_capital``
-        (:math:`\prod (1 + k_i)`).
+        (:math:`\prod (1 + k_i)`). Under the ``"warn"`` and ``"nan"``
+        options the costs computed from an invalid tax rate or debt ratio
+        are ``nan`` (and the cumulative cost from that year on).
 
     Raises
     ------
     ValueError
         If the per-year inputs have different lengths or more than one
-        dimension, or (``invalid`` option ``"raise"``) a debt ratio is
-        outside [0, 1].
+        dimension, or (``invalid`` option ``"raise"``) a tax rate or a debt
+        ratio is outside [0, 1].
 
     See Also
     --------
@@ -1275,6 +1350,14 @@ def cost_of_capital_path(
     rf, b, erp, kd, t, dc = (
         np.broadcast_to(a, (n,)).astype(np.float64) for a in arrays
     )
+    bad_tax = (t < 0.0) | (t > 1.0)
+    bad_debt = (dc < 0.0) | (dc > 1.0)
+    # Report each invalid input once, by its name, and pass it on as missing
+    # so that the cost of capital functions do not report it again.
+    if domain_check(bad_tax, "tax_rate must be between 0 and 1") is not None:
+        t = np.where(bad_tax, np.nan, t)
+    if domain_check(bad_debt, "debt_to_capital must be between 0 and 1") is not None:
+        dc = np.where(bad_debt, np.nan, dc)
     ke = capm_cost_of_equity(rf, b, erp)
     k = np.asarray(wacc(ke, kd, t, dc), dtype=np.float64)
     if index is None:
@@ -1429,8 +1512,10 @@ def fcff_distress_adjusted(
         Revenue of the current year.
     revenue_growth : array_like or pandas.Series
         Revenue growth of each forecast year; its length sets the horizon
-        and a Series index labels the projection. A per-year input given as
-        a Series must share this index.
+        and a Series index labels the projection. Per-year Series among the
+        inputs are aligned on their labels as in pandas arithmetic (never
+        paired by position); Series with different labels raise
+        ``ValueError``.
     operating_margin : float or array_like
         Pre-tax operating margin of each forecast year.
     tax_rate : float
@@ -1579,7 +1664,16 @@ def fcff_distress_adjusted(
     >>> round(res.distress_adjusted_value_per_share, 2)
     14.7
     """
-    growth, _ = as_1d(revenue_growth, "revenue_growth")
+    # Per-year Series are matched on their labels (as the going-concern
+    # model does), so the reinvestment rates below line up with its years.
+    years = _align_years(
+        revenue_growth=revenue_growth,
+        operating_margin=operating_margin,
+        cost_of_capital=cost_of_capital,
+        reinvestment_rate=reinvestment_rate,
+        sales_to_capital=sales_to_capital,
+    )
+    growth, _ = as_1d(years["revenue_growth"], "revenue_growth")
     n = growth.size
     if n == 0:
         raise ValueError("revenue_growth must have at least one forecast year")
@@ -1590,13 +1684,13 @@ def fcff_distress_adjusted(
     # The going concern is the revenue-driven valuation of chapter 23.
     going = fcff_revenue_driven(
         base_revenue,
-        revenue_growth,
-        operating_margin,
+        years["revenue_growth"],
+        years["operating_margin"],
         _scalar(tax_rate, "tax_rate"),
-        cost_of_capital,
+        years["cost_of_capital"],
         stable_growth,
-        sales_to_capital=sales_to_capital,
-        reinvestment_rate=reinvestment_rate,
+        sales_to_capital=years["sales_to_capital"],
+        reinvestment_rate=years["reinvestment_rate"],
         nol=nol,
         stable_operating_margin=stable_operating_margin,
         stable_roc=stable_roc,
@@ -1607,7 +1701,7 @@ def fcff_distress_adjusted(
     )
     table = going.projection.copy()
     if reinvestment_rate is not None:
-        rate = _per_year(reinvestment_rate, n, "reinvestment_rate")
+        rate = _per_year(years["reinvestment_rate"], n, "reinvestment_rate")
     else:
         after_tax = table["ebit_after_tax"].to_numpy()
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -1626,9 +1720,14 @@ def fcff_distress_adjusted(
         shares = float("nan")
     else:
         shares = _scalar(shares_outstanding, "shares_outstanding")
-        if domain_check(not shares > 0.0, "shares_outstanding must be positive"):
+        if domain_check(shares <= 0.0, "shares_outstanding must be positive"):
             shares = float("nan")
-    debt_d = debt_ if distress_debt is None else _scalar(distress_debt, "distress_debt")
+    if distress_debt is None:
+        debt_d = debt_
+    else:
+        debt_d = _scalar(distress_debt, "distress_debt")
+        if domain_check(debt_d < 0.0, "distress_debt must be non-negative"):
+            debt_d = float("nan")
     sale = _scalar(distress_sale_value, "distress_sale_value")
     equity_d = float(distress_equity_value(sale, debt_d))
     p = _scalar(probability_of_distress, "probability_of_distress")

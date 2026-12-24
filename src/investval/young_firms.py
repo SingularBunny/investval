@@ -56,6 +56,7 @@ from scipy.optimize import brentq
 from ._results import Result
 from ._typing import FloatLike
 from ._validation import (
+    align_pandas,
     apply_elementwise,
     apply_mask,
     as_1d,
@@ -313,21 +314,37 @@ def _non_negative_int(x: Any, name: str) -> int:
     return int(x)
 
 
-def _per_year(x: Any, n: int, name: str, index: pd.Index | None) -> np.ndarray:
+def _per_year(x: Any, n: int, name: str) -> np.ndarray:
     """Broadcast a scalar or check a per-year sequence against the forecast."""
     if isinstance(x, pd.DataFrame):
         raise TypeError(f"{name} must be a scalar or a one-dimensional sequence")
     if np.ndim(x) == 0 and not isinstance(x, pd.Series):
         return np.full(n, _scalar(x, name))
-    values, labels = as_1d(x, name)
+    values, _ = as_1d(x, name)
     if values.size != n:
         raise ValueError(
             f"{name} must be a scalar or have one value per year ({n}); "
             f"got {values.size}"
         )
-    if labels is not None and index is not None and not labels.equals(index):
-        raise ValueError(f"{name} must share the index of revenue_growth")
     return values
+
+
+def _align_years(**inputs: Any) -> tuple[dict[str, Any], pd.Index | None]:
+    """Align the per-year Series among ``inputs`` on their labels.
+
+    Series are aligned with :func:`investval._validation.align_pandas`, as
+    pandas arithmetic does (the same labels in another order are matched,
+    never paired by position). Series whose labels differ, not only in
+    order, describe different years: a structural error. Returns the
+    inputs and the labels of the years (``None`` without a Series).
+    """
+    aligned = dict(zip(inputs, align_pandas(*inputs.values()), strict=True))
+    series = [name for name, value in inputs.items() if isinstance(value, pd.Series)]
+    if any(len(aligned[name]) != len(inputs[name]) for name in series):
+        labels = "; ".join(f"{name} {list(inputs[name].index)}" for name in series)
+        raise ValueError(f"the per-year Series must have the same labels; got {labels}")
+    index = aligned[series[0]].index if series else None
+    return aligned, index
 
 
 def _check_options(approach: str, n_options: float, strike: float | None) -> None:
@@ -360,8 +377,8 @@ def _value_per_share(
         return math.nan
     shares = _scalar(shares_outstanding, "shares_outstanding")
     mask = combine_masks(
-        domain_check(not shares > 0.0, "shares_outstanding must be positive"),
-        domain_check(not k >= 0.0, "n_options must be non-negative"),
+        domain_check(shares <= 0.0, "shares_outstanding must be positive"),
+        domain_check(k < 0.0, "n_options must be non-negative"),
     )
     if mask is not None:
         return math.nan
@@ -518,7 +535,7 @@ def failure_probability(
         :func:`load_firm_survival_rates`, or ``"All firms"``.
     n_years : int, array_like of int or pandas object
         Years since founding; must be a column of the table (1 to 7 for the
-        book's table).
+        book's table). A missing value (``nan``) gives ``nan``.
     survival_rates : pandas.DataFrame, optional
         Survival table with sectors as rows and years as integer columns,
         shares as decimals. Defaults to the book's table 23.1 (firms founded
@@ -574,6 +591,8 @@ def failure_probability(
         raise ValueError("survival_rates must have integer years as columns") from exc
 
     def lookup(years: float) -> float:
+        if math.isnan(years):  # missing, not invalid
+            return math.nan
         if not (math.isfinite(years) and years.is_integer() and int(years) in rates):
             raise ValueError(f"n_years must be one of {sorted(rates)}; got {years}")
         return 1.0 - rates[int(years)]
@@ -923,14 +942,16 @@ def rescale_growth_path(revenue_growth: Any, compounded_growth: float) -> Any:
     Returns
     -------
     ndarray or pandas.Series
-        The rescaled path, with the index and name of a Series input.
+        The rescaled path, with the index and name of a Series input. A
+        missing (``nan``) year or target makes the whole path ``nan``: the
+        scale factor depends on every year.
 
     Raises
     ------
     ValueError
         If the path is empty or not one-dimensional, or (with the
-        ``invalid`` option ``"raise"``) if it has negative values or no
-        positive value, or ``compounded_growth <= -1``.
+        ``invalid`` option ``"raise"``) if it has negative or infinite
+        values or no positive value, or ``compounded_growth <= -1``.
     TypeError
         If ``compounded_growth`` is not a scalar.
 
@@ -974,14 +995,18 @@ def rescale_growth_path(revenue_growth: Any, compounded_growth: float) -> Any:
     if n == 0:
         raise ValueError("revenue_growth must hold at least one year")
     target = float(compounded_growth)
+    known = growth[~np.isnan(growth)]
     mask = combine_masks(
-        domain_check(not target > -1.0, "compounded_growth must be greater than -1"),
+        domain_check(target <= -1.0, "compounded_growth must be greater than -1"),
         domain_check(
-            bool(np.any(growth < 0.0) or not np.any(growth > 0.0)),
-            "revenue_growth must be non-negative with at least one positive value",
+            bool(np.any((known < 0.0) | np.isinf(known)) or not np.any(known > 0.0)),
+            "revenue_growth must be finite and non-negative with at least one "
+            "positive value",
         ),
     )
-    if mask is not None:
+    if mask is not None or math.isnan(target) or known.size < n:
+        # Invalid, or missing (nan) inputs: the scale factor depends on every
+        # year, so the whole path is unknown.
         scaled = np.full(n, np.nan)
     else:
         goal = n * math.log1p(target)
@@ -989,17 +1014,19 @@ def rescale_growth_path(revenue_growth: Any, compounded_growth: float) -> Any:
         def gap(k: float) -> float:
             return float(np.sum(np.log1p(k * growth))) - goal
 
-        if goal >= 0.0:
-            lo, hi = 0.0, 1.0
-            while gap(hi) < 0.0:
-                hi *= 2.0
-        else:
-            hi = 0.0
-            floor = -1.0 / float(growth.max())
-            lo = floor / 2.0
-            while gap(lo) > 0.0:
-                lo = floor + (lo - floor) / 2.0
-        k = lo if gap(lo) == 0.0 else brentq(gap, lo, hi, xtol=1e-15)
+        # The bracket may touch k * max(growth) = -1, where log1p is -inf.
+        with np.errstate(divide="ignore"):
+            if goal >= 0.0:
+                lo, hi = 0.0, 1.0
+                while gap(hi) < 0.0:
+                    hi *= 2.0
+            else:
+                hi = 0.0
+                floor = -1.0 / float(growth.max())
+                lo = floor / 2.0
+                while gap(lo) > 0.0:
+                    lo = floor + (lo - floor) / 2.0
+            k = lo if gap(lo) == 0.0 else brentq(gap, lo, hi, xtol=1e-15)
         scaled = k * growth
     if isinstance(revenue_growth, pd.Series):
         return pd.Series(scaled, index=revenue_growth.index, name=revenue_growth.name)
@@ -1081,7 +1108,10 @@ def fcff_revenue_driven(
         Revenue of the latest twelve months (year 0); must be positive.
     revenue_growth : array_like or pandas.Series
         Revenue growth of each forecast year; its length sets the horizon
-        and a Series index labels the projection. See
+        and a Series index labels the projection. Per-year Series among the
+        inputs are aligned on their labels as in pandas arithmetic (never
+        paired by position) and label the projection; Series with different
+        labels raise ``ValueError``. See
         :func:`investval.growth.revenue_growth_from_market_share` and
         :func:`rescale_growth_path`.
     operating_margin : float, array_like or pandas.Series
@@ -1092,7 +1122,7 @@ def fcff_revenue_driven(
         Marginal tax rate, constant or one per year, in [0, 1].
     cost_of_capital : float, array_like or pandas.Series
         Cost of capital of each year, compounded year by year (see
-        :func:`investval.cost_of_capital.wacc`).
+        :func:`investval.cost_of_capital.wacc`); greater than -1.
     stable_growth : float
         Growth rate after the forecast; must be below the stable cost of
         capital.
@@ -1173,8 +1203,8 @@ def fcff_revenue_driven(
     Raises
     ------
     ValueError
-        If a per-year input has the wrong length or another index than
-        ``revenue_growth``, not exactly one of ``sales_to_capital`` and
+        If a per-year input has the wrong length or other labels than the
+        forecast years, not exactly one of ``sales_to_capital`` and
         ``reinvestment_rate`` or of ``stable_roc`` and
         ``stable_reinvestment_rate`` is given, ``options_approach`` is
         unknown, the treasury stock approach lacks a strike,
@@ -1183,8 +1213,9 @@ def fcff_revenue_driven(
         ``invalid`` option ``"raise"``) an input is outside its domain: base
         revenue, sales-to-capital ratio, stable return on capital or shares
         not positive, tax rates or the probability of failure outside
-        [0, 1], a negative NOL, or the stable cost of capital not above
-        stable growth.
+        [0, 1], a negative NOL, a cost of capital not above -1, or the
+        stable cost of capital not above stable growth. Each invalid input
+        is reported once, by its name.
     TypeError
         If a scalar input is an array.
 
@@ -1267,13 +1298,25 @@ def fcff_revenue_driven(
         raise ValueError("give exactly one of stable_roc and stable_reinvestment_rate")
     r0 = _scalar(base_revenue, "base_revenue")
     g_st = _scalar(stable_growth, "stable_growth")
-    growth, index = as_1d(revenue_growth, "revenue_growth")
+    # Per-year Series are matched on their labels, which label the forecast.
+    years, index = _align_years(
+        revenue_growth=revenue_growth,
+        operating_margin=operating_margin,
+        tax_rate=tax_rate,
+        cost_of_capital=cost_of_capital,
+        sales_to_capital=sales_to_capital,
+        reinvestment_rate=reinvestment_rate,
+    )
+    growth, _ = as_1d(years["revenue_growth"], "revenue_growth")
     n = growth.size
     if n == 0:
         raise ValueError("revenue_growth must hold at least one year")
-    margin = _per_year(operating_margin, n, "operating_margin", index)
-    rates_tax = _per_year(tax_rate, n, "tax_rate", index)
-    rates = _per_year(cost_of_capital, n, "cost_of_capital", index)
+    margin = _per_year(years["operating_margin"], n, "operating_margin")
+    rates_tax = _per_year(years["tax_rate"], n, "tax_rate")
+    rates = _per_year(years["cost_of_capital"], n, "cost_of_capital")
+    bad_rates = rates <= -1.0
+    if domain_check(bool(np.any(bad_rates)), "cost_of_capital must be greater than -1"):
+        rates = np.where(bad_rates, np.nan, rates)
 
     # Steps 2-3: revenue, operating income and taxes with losses carried forward.
     operations = revenue_projection(r0, growth, margin)
@@ -1285,7 +1328,7 @@ def fcff_revenue_driven(
     # Step 4: reinvestment from the revenue increase (possibly lagged) or
     # as a share of after-tax operating income.
     if sales_to_capital is not None:
-        s2c = _per_year(sales_to_capital, n, "sales_to_capital", index)
+        s2c = _per_year(years["sales_to_capital"], n, "sales_to_capital")
         later = revenue[-1] * (1.0 + g_st) ** np.arange(1, lag + 1)
         change = np.diff(np.concatenate(([r0], revenue, later)))[lag : lag + n]
         reinvest = np.asarray(
@@ -1293,7 +1336,7 @@ def fcff_revenue_driven(
         )
     else:
         reinvest = (
-            _per_year(reinvestment_rate, n, "reinvestment_rate", index) * after_tax
+            _per_year(years["reinvestment_rate"], n, "reinvestment_rate") * after_tax
         )
     fcff = after_tax - reinvest
     columns: dict[str, np.ndarray] = {
@@ -1324,23 +1367,32 @@ def fcff_revenue_driven(
         if stable_operating_margin is None
         else _scalar(stable_operating_margin, "stable_operating_margin")
     )
-    tax_st = (
-        float(rates_tax[-1])
-        if stable_tax_rate is None
-        else _scalar(stable_tax_rate, "stable_tax_rate")
-    )
+    if stable_tax_rate is None:
+        # The last year's rate, already checked with the per-year rates.
+        tax_st = float(rates_tax[-1])
+        if tax_st < 0.0 or tax_st > 1.0:
+            tax_st = math.nan
+    else:
+        tax_st = _scalar(stable_tax_rate, "stable_tax_rate")
+        if domain_check(
+            tax_st < 0.0 or tax_st > 1.0, "stable_tax_rate must be between 0 and 1"
+        ):
+            tax_st = math.nan
     rate_st = (
         float(rates[-1])
         if stable_cost_of_capital is None
         else _scalar(stable_cost_of_capital, "stable_cost_of_capital")
     )
-    tax_mask = domain_check(
-        not 0.0 <= tax_st <= 1.0, "stable_tax_rate must be between 0 and 1"
-    )
+    if domain_check(
+        rate_st <= g_st, "stable_cost_of_capital must be greater than stable_growth"
+    ):
+        rate_st = math.nan
     revenue_next = float(revenue[-1]) * (1.0 + g_st)
-    earnings_next = math.nan if tax_mask else revenue_next * margin_st * (1.0 - tax_st)
+    earnings_next = revenue_next * margin_st * (1.0 - tax_st)
     if stable_roc is not None:
         roc_st = _scalar(stable_roc, "stable_roc")
+        if domain_check(roc_st <= 0.0, "stable_roc must be positive"):
+            roc_st = math.nan
         rr_st = float(_stable_reinvestment_rate(g_st, roc_st))
         tv = terminal_value_from_earnings(earnings_next, rate_st, g_st, roc_st)
     else:
@@ -1354,7 +1406,7 @@ def fcff_revenue_driven(
     # Survival, non-operating assets and claims on the firm.
     p = _scalar(probability_of_failure, "probability_of_failure")
     if domain_check(
-        not 0.0 <= p <= 1.0, "probability_of_failure must be between 0 and 1"
+        p < 0.0 or p > 1.0, "probability_of_failure must be between 0 and 1"
     ):
         p = math.nan
     distress = _scalar(distress_sale_value, "distress_sale_value")

@@ -76,6 +76,7 @@ from scipy import special
 from ._results import Result
 from ._typing import FloatLike
 from ._validation import (
+    align_pandas,
     apply_mask,
     as_1d,
     check_option,
@@ -209,6 +210,22 @@ def _count(value: Any, name: str, *, minimum: int = 0) -> int:
 def _between(x: Any, low: float, high: float) -> Any:
     """True where ``x`` lies outside ``[low, high]`` (``nan`` is not flagged)."""
     return (x < low) | (x > high)
+
+
+def _checked_tax_rate(tax_rate: Any) -> float:
+    """A scalar tax rate of a model; ``nan`` once reported outside [0, 1]."""
+    t = _scalar(tax_rate, "tax_rate")
+    if domain_check(t < 0.0 or t > 1.0, "tax_rate must be between 0 and 1"):
+        return float("nan")
+    return t
+
+
+def _checked_cost_of_capital(value: Any, name: str) -> float:
+    """A scalar discount rate of a model; ``nan`` once reported not above -1."""
+    rate = _scalar(value, name)
+    if domain_check(rate <= -1.0, f"{name} must be greater than -1"):
+        return float("nan")
+    return rate
 
 
 def _fcff_projection(
@@ -368,10 +385,8 @@ def _silber_discount(
         return 1.0 - np.exp(log_ratio) / 100.0
 
 
-def _per_year(x: Any, n: int, name: str, index: pd.Index | None) -> np.ndarray:
+def _per_year(x: Any, n: int, name: str) -> np.ndarray:
     """A scalar or one value per forecast year, as a float array of length n."""
-    if isinstance(x, pd.Series) and index is not None:
-        x = x.reindex(index)
     arr = np.asarray(x, dtype=np.float64)
     if arr.ndim == 0:
         return np.full(n, float(arr))
@@ -381,6 +396,24 @@ def _per_year(x: Any, n: int, name: str, index: pd.Index | None) -> np.ndarray:
             f"got shape {arr.shape}"
         )
     return arr
+
+
+def _align_years(**inputs: Any) -> tuple[dict[str, Any], pd.Index | None]:
+    """Align the per-year Series among ``inputs`` on their labels.
+
+    Series are aligned with :func:`investval._validation.align_pandas`, as
+    pandas arithmetic does (the same labels in another order are matched,
+    never paired by position). Series whose labels differ, not only in
+    order, describe different years: a structural error. Returns the
+    inputs and the labels of the years (``None`` without a Series).
+    """
+    aligned = dict(zip(inputs, align_pandas(*inputs.values()), strict=True))
+    series = [name for name, value in inputs.items() if isinstance(value, pd.Series)]
+    if any(len(aligned[name]) != len(inputs[name]) for name in series):
+        labels = "; ".join(f"{name} {list(inputs[name].index)}" for name in series)
+        raise ValueError(f"the per-year Series must have the same labels; got {labels}")
+    index = aligned[series[0]].index if series else None
+    return aligned, index
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +691,8 @@ def private_firm_cost_of_capital(
         average or target); non-negative.
     tax_rate : float, array_like or pandas object
         Marginal tax rate of the buyer (corporate rate for a public buyer
-        or an IPO, the individual's rate for a private buyer).
+        or an IPO, the individual's rate for a private buyer); between 0
+        and 1.
     riskfree_rate : float, array_like or pandas object
         Risk-free rate.
     equity_risk_premium : float, array_like or pandas object
@@ -681,8 +715,9 @@ def private_firm_cost_of_capital(
     Raises
     ------
     ValueError
-        If the correlation is not in (0, 1] or the debt-to-equity ratio is
-        negative and the ``invalid`` option is ``"raise"``.
+        If the correlation is not in (0, 1], the debt-to-equity ratio is
+        negative or the tax rate is outside [0, 1] and the ``invalid``
+        option is ``"raise"``.
 
     See Also
     --------
@@ -730,13 +765,16 @@ def private_firm_cost_of_capital(
     )
     bad_rho = _bad_correlation(rho)
     bad_de = de < 0.0
+    bad_t = _between(t, 0.0, 1.0)
     mask = combine_masks(
         domain_check(bad_rho, "correlation must be in (0, 1]"),
         domain_check(bad_de, "debt_to_equity must be non-negative"),
+        domain_check(bad_t, "tax_rate must be between 0 and 1"),
     )
     if mask is not None:
         rho = _nan_where(rho, bad_rho)
         de = _nan_where(de, bad_de)
+        t = _nan_where(t, bad_t)
     total = total_beta(bu, rho)
     levered = lever_beta(total, de, t)
     ke = capm_cost_of_equity(rf, levered, erp)
@@ -932,8 +970,10 @@ def consistent_cost_of_capital(
         if not np.isfinite(current.cost_of_capital):
             return failed(current, n)
         value = float(firm_value(current.cost_of_capital))
+        if np.isnan(value):  # a missing value propagates, without a report
+            return failed(current, n)
         equity = value - d
-        if not equity > 0.0:
+        if equity <= 0.0:
             message = (
                 f"firm value must exceed debt to weight equity; got firm value "
                 f"{value!r} and debt {d!r}"
@@ -1787,9 +1827,18 @@ def illiquidity_discount_put(
     >>> round(illiquidity_discount_put(0.30, 2.0, 0.035), 4)
     0.1307
     """
-    return black_scholes_put(
-        1.0, 1.0, maturity, volatility, riskfree_rate, dividend_yield
+    sigma, t, r, q = prepare(volatility, maturity, riskfree_rate, dividend_yield)
+    bad_sigma = sigma < 0.0
+    bad_t = t < 0.0
+    mask = combine_masks(
+        domain_check(bad_sigma, "volatility must be non-negative"),
+        domain_check(bad_t, "maturity must be non-negative"),
     )
+    if mask is not None:
+        # Reported once here; the option pricer then sees missing values.
+        sigma = _nan_where(sigma, bad_sigma)
+        t = _nan_where(t, bad_t)
+    return finalize(apply_mask(black_scholes_put(1.0, 1.0, t, sigma, r, q), mask))
 
 
 def illiquidity_discount_lookback(volatility: FloatLike, maturity: FloatLike) -> Any:
@@ -2091,8 +2140,9 @@ def private_firm_finite_life(
         If ``n_years`` is not an integer or another input is not a scalar.
     ValueError
         If ``n_years`` is below 1, or, under the default ``invalid``
-        option, the illiquidity discount is outside [0, 1] or the number of
-        shares is not positive.
+        option, the tax rate or the illiquidity discount is outside [0, 1],
+        the cost of capital is not above -1, the liquidation value is
+        infinite or the number of shares is not positive.
 
     See Also
     --------
@@ -2133,11 +2183,13 @@ def private_firm_finite_life(
     """
     n = _count(n_years, "n_years", minimum=1)
     ebit0 = _scalar(base_ebit, "base_ebit")
-    t = _scalar(tax_rate, "tax_rate")
+    t = _checked_tax_rate(tax_rate)
     g = _scalar(growth, "growth")
-    kc = _scalar(cost_of_capital, "cost_of_capital")
+    kc = _checked_cost_of_capital(cost_of_capital, "cost_of_capital")
     rr = _scalar(reinvestment_rate, "reinvestment_rate")
     liquidation = _scalar(liquidation_value, "liquidation_value")
+    if domain_check(np.isinf(liquidation), "liquidation_value must be finite"):
+        liquidation = float("nan")
     base = _fcff_projection(
         ebit0, t, np.full(n, g), np.full(n, rr), np.full(n, kc), liquidation
     )
@@ -2241,8 +2293,10 @@ def private_firm_going_concern(
     ValueError
         If not exactly one of ``stable_reinvestment_rate`` and
         ``stable_roc`` is given, a length is negative, or, under the default
-        ``invalid`` option, the stable cost of capital does not exceed the
-        stable growth rate or the stable return on capital is not positive.
+        ``invalid`` option, the tax rate is outside [0, 1], the cost of
+        capital is not above -1, the stable cost of capital does not exceed
+        the stable growth rate or the stable return on capital is not
+        positive.
 
     See Also
     --------
@@ -2296,9 +2350,9 @@ def private_firm_going_concern(
     n1 = _count(n_years, "n_years")
     n2 = _count(n_transition_years, "n_transition_years")
     ebit0 = _scalar(base_ebit, "base_ebit")
-    t = _scalar(tax_rate, "tax_rate")
+    t = _checked_tax_rate(tax_rate)
     g = _scalar(high_growth, "high_growth")
-    kc = _scalar(cost_of_capital, "cost_of_capital")
+    kc = _checked_cost_of_capital(cost_of_capital, "cost_of_capital")
     gn = _scalar(stable_growth, "stable_growth")
     rr = _scalar(reinvestment_rate, "reinvestment_rate")
     kc_st = (
@@ -2554,7 +2608,10 @@ def private_firm_staged(
     correlations : float or array_like of shape (n,)
         Correlation of the marginal investor with the market in each year,
         in (0, 1]: of the firm for an undiversified owner, of the investor's
-        portfolio for a venture capitalist.
+        portfolio for a venture capitalist. Per-year Series among
+        ``cash_flows``, ``beta`` and ``correlations`` are aligned on their
+        labels as in pandas arithmetic (never paired by position) and label
+        the projection; Series with different labels raise ``ValueError``.
     riskfree_rate : float
         Risk-free rate.
     equity_risk_premium : float
@@ -2578,9 +2635,10 @@ def private_firm_staged(
     ------
     ValueError
         If ``beta`` or ``correlations`` does not have one value per year,
-        ``cash_flows`` is empty, or, under the default ``invalid`` option, a
-        correlation is outside (0, 1] or the terminal cost of equity does
-        not exceed ``stable_growth``.
+        per-year Series have different labels, ``cash_flows`` is empty, or,
+        under the default ``invalid`` option, a correlation is outside
+        (0, 1] or the terminal cost of equity does not exceed
+        ``stable_growth``.
     TypeError
         If a scalar input is an array.
 
@@ -2622,12 +2680,15 @@ def private_firm_staged(
     >>> round(res.terminal_value), round(res.value)
     (2500, 1502)
     """
-    flows, index = as_1d(cash_flows, "cash_flows")
+    years, index = _align_years(
+        cash_flows=cash_flows, beta=beta, correlations=correlations
+    )
+    flows, _ = as_1d(years["cash_flows"], "cash_flows")
     n = flows.size
     if n == 0:
         raise ValueError("cash_flows must contain at least one year")
-    betas = _per_year(beta, n, "beta", index)
-    rhos = _per_year(correlations, n, "correlations", index)
+    betas = _per_year(years["beta"], n, "beta")
+    rhos = _per_year(years["correlations"], n, "correlations")
     rf = _scalar(riskfree_rate, "riskfree_rate")
     erp = _scalar(equity_risk_premium, "equity_risk_premium")
     gn = _scalar(stable_growth, "stable_growth")

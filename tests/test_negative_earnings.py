@@ -354,10 +354,9 @@ class TestProbabilityFromBondPrice:
 
     @given(
         st.floats(0.0, 0.5),
-        # Zero or at least 1 basis point: investval.tvm.bond_price loses the
-        # coupons to cancellation at rates within about 1e-9 of zero, and
-        # the yield the probability comes from inherits it.
-        st.one_of(st.just(0.0), st.floats(1e-4, 0.10)),
+        # Any rate, tiny ones included: the equation is solved for the
+        # probability directly, without cancellation near a zero rate.
+        st.floats(0.0, 0.10),
         st.floats(0.0, 0.15),
         st.integers(1, 30),
     )
@@ -748,7 +747,7 @@ class TestCostOfCapitalPath:
             cost_of_capital_path(0.035, np.ones((2, 2)), 0.05, 0.08, 0.38, 0.3)
 
     def test_policies(self):
-        with pytest.raises(ValueError, match="capital weights"):
+        with pytest.raises(ValueError, match="debt_to_capital must be between"):
             cost_of_capital_path(0.035, [1.2, 1.1], 0.05, 0.08, 0.38, [0.5, 1.2])
         with iv.config_context(invalid="nan"):
             path = cost_of_capital_path(0.035, [1.2, 1.1], 0.05, 0.08, 0.38, [0.5, 1.2])
@@ -1194,3 +1193,138 @@ class TestIllustrations:
         # 132.36 + 819.15 = 951.51 against the printed 951.52 (rounding).
         assert res.value == pytest.approx(951.52, abs=0.01)
         assert res.value + 80.46 - 847.73 == pytest.approx(184.25, abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# Regressions found by the independent review (R8)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRegressions:
+    def test_missing_prices_propagate_silently(self):
+        # nan is a missing value, not an invalid one: no error, no warning.
+        out = normalized_earnings_commodity_price(
+            666.0, 1342.0, [109.39, np.nan], [102.58, 102.58]
+        )
+        assert out[0] == pytest.approx(582.45, abs=0.005) and np.isnan(out[1])
+        na = pd.Series([109.39, pd.NA], dtype="Float64")
+        assert np.isnan(
+            normalized_earnings_commodity_price(666.0, 1342.0, na, 102.58)[1]
+        )
+        for args in (
+            ([974.0, np.nan], 1000.0, 0.07625, 0.035, 7),
+            (974.0, 1000.0, 0.07625, [0.035, np.nan], 7),
+            (974.0, 1000.0, 0.07625, 0.035, [7, np.nan]),
+        ):
+            out = probability_of_distress_from_bond_price(*args)
+            assert out[0] == pytest.approx(0.0428, abs=5e-5) and np.isnan(out[1])
+
+    def test_deeply_distressed_bond_does_not_leak_solver_errors(self):
+        # A price below about 0.77 % of par needs a yield above 1000 %; the
+        # equation is solved for the probability, which tends to one.
+        out = probability_of_distress_from_bond_price(1e-12, 1000.0, 0.07625, 0.035, 7)
+        assert 0.999999 < out <= 1.0
+        out = probability_of_distress_from_bond_price(5.0, 1000.0, 0.07625, 0.035, 7)
+        assert 0.5 < out < 1.0
+
+    def test_long_bond_does_not_warn(self):
+        # warnings are errors in the test suite: overflow must not leak. A
+        # very long bond prices like a perpetuity: y = 76.25 / 974.
+        out = probability_of_distress_from_bond_price(
+            974.0, 1000.0, 0.07625, 0.035, 1e6
+        )
+        y = 76.25 / 974.0
+        assert out == pytest.approx(1.0 - 1.035 / (1.0 + y), rel=1e-9)
+
+    def test_matches_the_yield_identity(self):
+        from investval.tvm import bond_price, bond_yield
+
+        price = 0.8 * float(bond_price(1000.0, 0.06, 0.04, 12))
+        y = float(bond_yield(price, 1000.0, 0.06, 12))
+        out = probability_of_distress_from_bond_price(price, 1000.0, 0.06, 0.04, 12)
+        assert out == pytest.approx(1.0 - 1.04 / (1.0 + y), abs=1e-12)
+
+    def test_cost_of_capital_path_checks_tax_rate_and_debt_ratio_once(self):
+        with pytest.raises(ValueError, match="tax_rate must be between 0 and 1"):
+            cost_of_capital_path(0.03, [1.2, 1.1], 0.05, 0.07, [0.3, 1.5], 0.4)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            path = cost_of_capital_path(
+                0.03, [1.2, 1.1], 0.05, 0.07, [0.3, 1.5], [0.4, 1.2]
+            )
+        assert [str(w.message) for w in record] == [
+            "tax_rate must be between 0 and 1",
+            "debt_to_capital must be between 0 and 1",
+        ]
+        assert np.isfinite(path["cost_of_capital"].iloc[0])
+        assert np.isnan(path["cost_of_capital"].iloc[1])
+        assert np.isnan(path["after_tax_cost_of_debt"].iloc[1])
+
+    def test_one_warning_naming_the_input(self):
+        path = _mgm_book_cost_of_capital()["cost_of_capital"]
+        cases = [
+            ({"stable_roc": 0.0}, "stable_roc must be positive"),
+            ({"distress_debt": -5.0}, "distress_debt must be non-negative"),
+        ]
+        for overrides, message in cases:
+            with (
+                iv.config_context(invalid="warn"),
+                pytest.warns(InvalidInputWarning) as record,
+            ):
+                _mgm_valuation(path, **overrides)
+            assert [str(w.message) for w in record] == [message]
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            fcff_distress_adjusted(
+                6019.0,
+                MGM_GROWTH,
+                _mgm_margins(),
+                1.5,
+                path,
+                0.03,
+                reinvestment_rate=MGM_REINVESTMENT_RATE,
+                stable_roc=0.10,
+                debt=10_952.0,
+                probability_of_distress=0.3,
+                distress_sale_value=0.0,
+            )
+        assert len(record) == 1 and "tax_rate" in str(record[0].message)
+        with pytest.raises(ValueError, match="cost_of_capital must be greater than -1"):
+            _mgm_valuation(np.r_[path.to_numpy()[:-1], -1.5])
+
+    def test_missing_share_count_propagates(self):
+        path = _mgm_book_cost_of_capital()["cost_of_capital"]
+        res = _mgm_valuation(path, shares_outstanding=float("nan"))
+        assert np.isnan(res.value_per_share)
+        assert res.equity_value == pytest.approx(11_127.0, abs=5.0)
+
+    def test_reinvestment_series_matched_by_label(self):
+        path = _mgm_book_cost_of_capital()["cost_of_capital"]
+        years = pd.Index(range(2011, 2021), name="year")
+        growth = pd.Series(MGM_GROWTH, index=years)
+        rates = pd.Series(MGM_REINVESTMENT_RATE, index=years)
+        in_order = _mgm_valuation(path.to_numpy(), reinvestment_rate=rates)
+        reordered = fcff_distress_adjusted(
+            6019.0,
+            growth,
+            _mgm_margins(),
+            0.38,
+            path.to_numpy(),
+            0.03,
+            reinvestment_rate=rates[::-1],
+            stable_operating_margin=0.1984,
+            stable_roc=0.10,
+            cash=499.0,
+            debt=10_952.0,
+            shares_outstanding=488.59,
+            probability_of_distress=0.0,
+            distress_sale_value=0.0,
+        )
+        assert reordered.value == pytest.approx(in_order.value, rel=1e-12)
+        assert_allclose(
+            reordered.projection["reinvestment_rate"], MGM_REINVESTMENT_RATE
+        )

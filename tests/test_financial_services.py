@@ -1036,3 +1036,168 @@ class TestDatasets:
         table = load_european_banks()
         table.loc["Alpha Bank SA", "pbv"] = 99.0
         assert load_european_banks().loc["Alpha Bank SA", "pbv"] == pytest.approx(0.42)
+
+
+# ---------------------------------------------------------------------------
+# Regressions found by the independent review (R8)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRegressions:
+    def test_per_year_series_matched_by_label(self):
+        # Per-year Series are paired with the forecast years by label, never
+        # by position.
+        roe = pd.Series([0.20, 0.15], index=[2011, 2012])
+        in_order = excess_return_n_stage(
+            100.0,
+            roe,
+            pd.Series([0.0, 0.5], index=[2011, 2012]),
+            [0.12, 0.10],
+            0.02,
+            stable_roe=0.11,
+        )
+        reordered = excess_return_n_stage(
+            100.0,
+            roe,
+            pd.Series([0.5, 0.0], index=[2012, 2011]),
+            pd.Series([0.10, 0.12], index=[2012, 2011]),
+            0.02,
+            stable_roe=0.11,
+        )
+        assert reordered.value == pytest.approx(in_order.value, rel=1e-12)
+        assert in_order.value == pytest.approx(125.10146, abs=1e-5)
+        assert list(reordered.projection["payout_ratio"]) == [0.0, 0.5]
+        with pytest.raises(ValueError, match=r"same labels; got roe .* payout_ratio"):
+            excess_return_n_stage(
+                100.0,
+                roe,
+                pd.Series([0.0, 0.5], index=[2012, 2013]),
+                0.10,
+                0.02,
+                stable_roe=0.11,
+            )
+
+    def test_regulatory_capital_series_matched_by_label(self):
+        growth = pd.Series([0.04, 0.05], index=[2011, 2012])
+        kwargs = {"stable_roe": 0.1, "base_capital_ratio": 0.1}
+        in_order = fcfe_regulatory_capital(
+            1000.0,
+            growth,
+            2,
+            pd.Series([0.10, 0.11], index=[2011, 2012]),
+            0.1,
+            0.1,
+            0.03,
+            **kwargs,
+        )
+        reordered = fcfe_regulatory_capital(
+            1000.0,
+            growth,
+            2,
+            pd.Series([0.11, 0.10], index=[2012, 2011]),
+            0.1,
+            pd.Series([0.1, 0.1], index=[2012, 2011]),
+            0.03,
+            **kwargs,
+        )
+        assert reordered.value == pytest.approx(in_order.value, rel=1e-12)
+        assert list(reordered.projection["capital_ratio"]) == [0.10, 0.11]
+        # The first per-year Series labels the projection even when the asset
+        # growth is a plain number.
+        labelled = fcfe_regulatory_capital(
+            1000.0,
+            0.04,
+            2,
+            0.1,
+            pd.Series([0.1, 0.12], index=[2020, 2021]),
+            0.1,
+            0.03,
+            stable_roe=0.1,
+        )
+        assert list(labelled.projection.index) == [2020, 2021]
+
+    def test_one_warning_for_an_invalid_cost_of_equity(self):
+        args = (100.0, [0.2, 0.15], 0.5, [0.12, -1.5], 0.02)
+        with pytest.raises(ValueError, match="cost_of_equity must be greater than -1"):
+            excess_return_n_stage(*args, stable_roe=0.11)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            res = excess_return_n_stage(*args, stable_roe=0.11)
+        assert [str(w.message) for w in record] == [
+            "cost_of_equity must be greater than -1"
+        ]
+        assert np.isnan(res.value)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            fcfe_regulatory_capital(
+                1000.0, 0.04, 2, 0.1, 0.1, [0.1, -2.0], 0.03, stable_roe=0.1
+            )
+        assert len(record) == 1
+
+    def test_invalid_capital_ratio_masks_what_depends_on_it(self):
+        with iv.config_context(invalid="nan"):
+            res = fcfe_regulatory_capital(
+                1000.0,
+                0.04,
+                3,
+                [0.1, 1.5, 0.1],
+                0.1,
+                0.1,
+                0.03,
+                stable_roe=0.1,
+                base_capital_ratio=0.1,
+            )
+        fcfe = res.projection["fcfe"].to_numpy()
+        # Year 2's capital is missing, so the FCFE of years 2 and 3 (through
+        # the change in capital) and the value are missing; year 1 and the
+        # terminal value, which rest on valid ratios, are not.
+        assert np.isfinite(fcfe[0]) and np.isnan(fcfe[1:]).all()
+        assert np.isnan(res.value) and np.isnan(res.pv_cash_flows)
+        assert np.isfinite(res.terminal_value)
+
+    def test_growth_adds_no_value_at_roe_equal_to_cost_of_equity(self):
+        # On beginning-of-year capital an ROE equal to the cost of equity is
+        # worth exactly today's regulatory capital, whatever the growth.
+        for growth in (0.0, 0.04, 0.10):
+            res = fcfe_regulatory_capital(
+                1000.0,
+                growth,
+                5,
+                0.1,
+                0.1,
+                0.1,
+                0.03,
+                stable_roe=0.1,
+                roe_basis="beginning",
+            )
+            assert res.value == pytest.approx(res.base_regulatory_capital, rel=1e-12)
+
+    def test_loan_portfolio_value_reports_its_own_rate_once(self):
+        with pytest.raises(ValueError, match="discount_rate must be greater than -1"):
+            loan_portfolio_value(70.0, 1000.0, 8, -1.5)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as record,
+        ):
+            out = loan_portfolio_value(70.0, 1000.0, 8, [0.065, -1.5])
+        assert [str(w.message) for w in record] == [
+            "discount_rate must be greater than -1"
+        ]
+        assert out[0] == pytest.approx(1030.44, abs=0.005) and np.isnan(out[1])
+        rate = pd.Series([0.065, -1.5], index=["a", "b"])
+        with iv.config_context(invalid="nan"):
+            labelled = loan_portfolio_value(70.0, 1000.0, 8, rate)
+        assert list(labelled.index) == ["a", "b"] and np.isnan(labelled["b"])
+
+    def test_loan_portfolio_value_extreme_inputs_do_not_warn(self):
+        # warnings are errors in the test suite: overflow must not leak.
+        assert loan_portfolio_value(70.0, 1000.0, 8, 1e300) == pytest.approx(
+            7e-299, rel=1e-9
+        )
+        assert loan_portfolio_value(70.0, 1000.0, 1e6, 0.065) == pytest.approx(
+            70.0 / 0.065
+        )
