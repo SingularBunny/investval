@@ -5,6 +5,10 @@ All notable changes to investval are recorded here, newest first. The format fol
 [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may change the
 interface; every such change is listed under **Changed** or **Removed** with what to do.
 
+Every commit to `main` that changes the public interface raises the version, using
+development versions `0.2.0.devN` between releases. An installer pinned to a git commit then
+sees a new version and rebuilds instead of keeping the old build.
+
 ## Stable interfaces
 
 These functions are used by other projects and keep their signature and behaviour; any
@@ -16,6 +20,8 @@ change to them is announced here before it is released:
   never change sign).
 
 ## [Unreleased]
+
+Current development version: `0.2.0.dev1`.
 
 ### Added
 
