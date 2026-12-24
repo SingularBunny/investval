@@ -1700,7 +1700,9 @@ def load_us_insurers() -> pd.DataFrame:
     --------
     >>> from investval.financial_services import load_us_insurers
     >>> table = load_us_insurers()
-    >>> table.loc["CNO Financial Group, Inc.", ["pe", "payout_ratio", "beta"]]
+    >>> table.loc["CNO Financial Group, Inc.", ["pe", "payout_ratio", "beta"]].astype(
+    ...     float
+    ... )
     pe              6.31
     payout_ratio    0.00
     beta            2.91
@@ -1750,7 +1752,7 @@ def load_european_banks() -> pd.DataFrame:
     --------
     >>> from investval.financial_services import load_european_banks
     >>> table = load_european_banks()
-    >>> table.loc["Alpha Bank SA", ["pbv", "roe", "growth", "beta"]]
+    >>> table.loc["Alpha Bank SA", ["pbv", "roe", "growth", "beta"]].astype(float)
     pbv       0.4200
     roe       0.0264
     growth   -0.4630

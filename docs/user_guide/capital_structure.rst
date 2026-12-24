@@ -35,8 +35,8 @@ at each debt ratio:
    array([10.5 , 10.41, 10.36, 10.27, 10.14, 10.15, 10.32, 10.5 , 10.64, 11.02, 11.4 ])
    >>> value.round(0)
    array([4711., 4807., 4862., 4970., 5121., 5108., 4907., 4711., 4569., 4223., 3926.])
-   >>> d[np.argmax(value)]
-   np.float64(0.4)
+   >>> float(d[np.argmax(value)])
+   0.4
 
 (The after-tax cost of debt is passed with a zero tax rate. The book prints
 the unlevered value as 4717; 212 / 0.045 = 4711, as at 70 %.) In practice

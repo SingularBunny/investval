@@ -235,7 +235,7 @@ class TestOptimalCapitalStructure:
         # Levered betas: four decimals on p. 565 (the 90 % row there, 4.8251,
         # is before the tax adjustment; p. 570 prints 5.05 after it).
         assert_allclose(
-            t["levered_beta"][:9],
+            t["levered_beta"].iloc[:9],
             [0.7333, 0.7838, 0.8470, 0.9281, 1.0364, 1.1879, 1.4153, 1.7941, 2.5519],
             atol=PCT,
         )
