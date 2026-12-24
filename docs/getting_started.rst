@@ -80,7 +80,8 @@ With a stable growth rate equal to the risk-free rate:
    >>> round(iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035), 2)
    57.44
 
-The book prints $57.46: it rounds intermediate results, investval does not.
+The book prints $57.46 because it starts from the unrounded 2010 dividend,
+about $2.2208, which it shows as $2.22.
 :doc:`book_errata` lists every such difference.
 
 The same call on arrays gives a sensitivity table in one line: rows are

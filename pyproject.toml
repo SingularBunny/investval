@@ -37,6 +37,10 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.urls]
+Source = "https://github.com/SingularBunny/investval"
+Issues = "https://github.com/SingularBunny/investval/issues"
+
 [dependency-groups]
 test = [
     "pytest>=8.1",

@@ -45,8 +45,8 @@ It is built in the image of NumPy, pandas and scikit-learn:
    )
    # The Gordon growth model values a dividend that grows at a constant rate
    # forever, next year's dividend / (cost of equity - growth).
-   iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035)
-   # 57.44 (the book prints 57.46 after rounding intermediate results)
+   round(iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035), 2)
+   # 57.44 (the book prints 57.46: it starts from the unrounded dividend, about $2.2208)
 
 The reference tables of the book describe markets at the start of 2011 or
 earlier. They reproduce its examples but are not current market data. The
