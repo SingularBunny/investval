@@ -241,8 +241,9 @@ def describe_multiples(
     Raises
     ------
     ValueError
-        If ``multiples`` has more than two dimensions, a percentile lies
-        outside [0, 1] or ``outliers`` is not one of the options.
+        If ``multiples`` has more than two dimensions or no columns, a
+        percentile lies outside [0, 1] or ``outliers`` is not one of the
+        options.
     TypeError
         If the values are not numeric.
 
@@ -318,20 +319,20 @@ def describe_multiples(
         out = _describe_column(values, q, exclude_nonpositive, upper_limit, outliers)
         out["percentiles"] = pd.Series(out["percentiles"], index=pd.Index(q))
         return MultipleStatisticsResult(**out)
+    if values.shape[1] == 0:
+        raise ValueError("multiples has no columns to describe")
     columns = frame.columns if frame is not None else pd.RangeIndex(values.shape[1])
     per_column = [
         _describe_column(values[:, j], q, exclude_nonpositive, upper_limit, outliers)
         for j in range(values.shape[1])
     ]
     fields: dict[str, Any] = {}
-    for key in per_column[0] if per_column else ():
+    for key in per_column[0]:
         if key == "percentiles":
             continue
         fields[key] = pd.Series([c[key] for c in per_column], index=columns)
     fields["percentiles"] = pd.DataFrame(
-        np.column_stack([c["percentiles"] for c in per_column])
-        if per_column
-        else np.empty((q.size, 0)),
+        np.column_stack([c["percentiles"] for c in per_column]),
         index=pd.Index(q),
         columns=columns,
     )
@@ -362,21 +363,26 @@ def aggregate_multiple(value: Any, metric: Any) -> Any:
         columns of a 2-D input are separate groups.
     metric : array_like, pandas.Series or pandas.DataFrame
         Denominator of each firm on the same basis: net income, EBITDA,
-        book value, revenue. Negative values (losses) are included.
+        book value, revenue. Negative values (losses) are included. Two
+        Series, or two DataFrames, are aligned on their labels; an array
+        pairs with the other input by position. The two inputs must have
+        the same shape: a Series is not broadcast against a DataFrame,
+        because the sums run over the firms of each column.
 
     Returns
     -------
     float, ndarray or pandas.Series
         The aggregate multiple: a float for 1-D inputs, one value per
         column for 2-D inputs (a Series indexed by the columns of a
-        DataFrame). Firms with a missing value or metric are ignored.
+        DataFrame). Firms with a missing value or metric are ignored; a
+        group in which no firm has both is ``nan``.
 
     Raises
     ------
     ValueError
         If the inputs do not have the same shape, or (``invalid`` option
-        ``"raise"``) the aggregated metric is not positive, so that the
-        multiple is not meaningful.
+        ``"raise"``) the aggregated metric of a group with firms is not
+        positive, so that the multiple is not meaningful.
 
     See Also
     --------
@@ -422,20 +428,29 @@ def aggregate_multiple(value: Any, metric: Any) -> Any:
     except (TypeError, ValueError) as exc:
         raise TypeError("value and metric must contain numbers") from exc
     if v.shape != m.shape:
+        hint = (
+            " (a Series or 1-D array is not broadcast against a DataFrame: the "
+            "sums run over the firms of each column)"
+            if v.ndim != m.ndim and frame is not None
+            else ""
+        )
         raise ValueError(
-            f"value and metric must have the same shape; got {v.shape} and {m.shape}"
+            f"value and metric must have the same shape{hint}; got {v.shape} and "
+            f"{m.shape}"
         )
     if v.ndim == 0 or v.ndim > 2:
         raise ValueError("value and metric must be one- or two-dimensional")
     usable = np.isfinite(v) & np.isfinite(m)
+    has_firms = usable.any(axis=0)
     total_value = np.where(usable, v, 0.0).sum(axis=0)
     total_metric = np.where(usable, m, 0.0).sum(axis=0)
     mask = domain_check(
-        total_metric <= 0.0,
+        has_firms & (total_metric <= 0.0),
         "the aggregated metric must be positive for the multiple to be meaningful",
     )
     with np.errstate(divide="ignore", invalid="ignore"):
-        result = apply_mask(total_value / total_metric, mask)
+        ratio = np.where(has_firms, total_value / total_metric, np.nan)
+    result = apply_mask(ratio, mask)
     if v.ndim == 2 and frame is not None:
         return pd.Series(np.asarray(result, dtype=np.float64), index=frame.columns)
     return finalize(np.asarray(result, dtype=np.float64))
@@ -489,7 +504,7 @@ def mismatch_quadrant(
         ``"undervalued"``, ``"overvalued"``, ``"high multiple, high
         fundamental"`` or ``"low multiple, low fundamental"`` for each
         firm (a value at a cutoff counts as high), ``None`` where a value
-        is missing. A Series keeps the firm labels.
+        or a cutoff is missing. A Series keeps the firm labels.
 
     Raises
     ------
@@ -550,7 +565,10 @@ def mismatch_quadrant(
         multiple_cutoff = float(np.median(m[usable])) if usable.any() else nan
     if fundamental_cutoff is None:
         fundamental_cutoff = float(np.median(f[usable])) if usable.any() else nan
-    m_cut, f_cut = multiple_cutoff, fundamental_cutoff
+    m_cut, f_cut = float(multiple_cutoff), float(fundamental_cutoff)
+    if np.isnan(m_cut) or np.isnan(f_cut):
+        # A missing cutoff leaves every quadrant unknown.
+        usable = np.zeros_like(usable)
     labels = np.empty(m.shape, dtype=object)
     for k in range(m.size):
         if usable[k]:

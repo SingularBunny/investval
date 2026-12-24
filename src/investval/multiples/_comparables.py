@@ -40,7 +40,8 @@ import numpy as np
 
 from .._results import Result
 from .._typing import FloatLike
-from .._validation import apply_mask, domain_check, finalize, prepare
+from .._validation import apply_mask, domain_check, finalize
+from ._inputs import prepare_inputs
 
 __all__ = [
     "CrossHoldingsMultipleResult",
@@ -131,7 +132,9 @@ def enterprise_value(
     >>> enterprise_value(800.0, 300.0, 100.0)
     1000.0
     """
-    e, d, c = prepare(market_value_of_equity, debt, cash)
+    e, d, c = prepare_inputs(
+        market_value_of_equity=market_value_of_equity, debt=debt, cash=cash
+    )
     return finalize(e + d - c)
 
 
@@ -252,7 +255,7 @@ def peg_ratio(pe: FloatLike, growth: FloatLike) -> Any:
     >>> round(peg_ratio(29.18, 0.095), 2)
     3.07
     """
-    pe, g = prepare(pe, growth)
+    pe, g = prepare_inputs(pe=pe, growth=growth)
     mask = domain_check(g <= 0.0, "growth must be positive for a PEG ratio")
     with np.errstate(divide="ignore", invalid="ignore"):
         result = pe / (100.0 * g)
@@ -306,7 +309,7 @@ def pe_from_peg(peg: FloatLike, growth: FloatLike) -> Any:
     >>> round(pe_from_peg(2.00, 0.035), 2)
     7.0
     """
-    peg, g = prepare(peg, growth)
+    peg, g = prepare_inputs(peg=peg, growth=growth)
     mask = domain_check(g <= 0.0, "growth must be positive for a PEG ratio")
     result = peg * 100.0 * g
     return finalize(apply_mask(result, mask))
@@ -353,7 +356,7 @@ def relative_multiple(multiple: FloatLike, benchmark: FloatLike) -> Any:
     >>> relative_multiple(30.0, 15.0)
     2.0
     """
-    m, b = prepare(multiple, benchmark)
+    m, b = prepare_inputs(multiple=multiple, benchmark=benchmark)
     mask = domain_check(b <= 0.0, "benchmark multiple must be positive")
     with np.errstate(divide="ignore", invalid="ignore"):
         result = m / b
@@ -493,8 +496,11 @@ def pe_before_rd(
     >>> round(pe_before_rd(13.28, -1.05, 1.20), 2)
     88.53
     """
-    v, ni, rd, amort = prepare(
-        market_value_of_equity, net_income, rd_expense, rd_amortization
+    v, ni, rd, amort = prepare_inputs(
+        market_value_of_equity=market_value_of_equity,
+        net_income=net_income,
+        rd_expense=rd_expense,
+        rd_amortization=rd_amortization,
     )
     earnings = ni + rd - amort
     mask = domain_check(
@@ -674,21 +680,21 @@ def ev_to_ebitda_cross_holdings(
     >>> round(res.proportional, 2), round(res.consolidated_adjusted, 2)
     (4.58, 4.4)
     """
-    (e, d, c, x, s1, e1, d1, c1, x1, s2, e2, d2, c2, x2) = prepare(
-        market_value_of_equity,
-        debt,
-        cash,
-        ebitda,
-        majority_stake,
-        majority_equity_value,
-        majority_debt,
-        majority_cash,
-        majority_ebitda,
-        minority_stake,
-        minority_equity_value,
-        minority_debt,
-        minority_cash,
-        minority_ebitda,
+    (e, d, c, x, s1, e1, d1, c1, x1, s2, e2, d2, c2, x2) = prepare_inputs(
+        market_value_of_equity=market_value_of_equity,
+        debt=debt,
+        cash=cash,
+        ebitda=ebitda,
+        majority_stake=majority_stake,
+        majority_equity_value=majority_equity_value,
+        majority_debt=majority_debt,
+        majority_cash=majority_cash,
+        majority_ebitda=majority_ebitda,
+        minority_stake=minority_stake,
+        minority_equity_value=minority_equity_value,
+        minority_debt=minority_debt,
+        minority_cash=minority_cash,
+        minority_ebitda=minority_ebitda,
     )
     parent_ebitda = x - x1
     proportional_ebitda = parent_ebitda + s1 * x1 + s2 * x2
@@ -764,7 +770,9 @@ def adjusted_book_value_of_equity(
     >>> 75 / adjusted_book_value_of_equity(25.0, buybacks=25.0)
     1.5
     """
-    bv, gw, bb = prepare(book_value_of_equity, goodwill, buybacks)
+    bv, gw, bb = prepare_inputs(
+        book_value_of_equity=book_value_of_equity, goodwill=goodwill, buybacks=buybacks
+    )
     return finalize(bv - gw + bb)
 
 
@@ -821,7 +829,7 @@ def tobins_q(market_value: FloatLike, replacement_cost: FloatLike) -> Any:
     >>> tobins_q(1200.0, 1000.0)
     1.2
     """
-    v, rc = prepare(market_value, replacement_cost)
+    v, rc = prepare_inputs(market_value=market_value, replacement_cost=replacement_cost)
     mask = domain_check(rc <= 0.0, "replacement_cost must be positive")
     with np.errstate(divide="ignore", invalid="ignore"):
         result = v / rc
@@ -887,8 +895,13 @@ def value_from_future_multiple(
     >>> round(value_from_future_multiple(4877.0, 0.82, 2.5945**0.1 - 1, 10))
     1541
     """
-    x, m, r, n = prepare(future_metric, multiple, discount_rate, n_years)
+    x, m, r, n = prepare_inputs(
+        future_metric=future_metric,
+        multiple=multiple,
+        discount_rate=discount_rate,
+        n_years=n_years,
+    )
     mask = domain_check(r <= -1.0, "discount_rate must be greater than -1 (-100 %)")
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         result = x * m / (1.0 + r) ** n
     return finalize(apply_mask(result, mask))

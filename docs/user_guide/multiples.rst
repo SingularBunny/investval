@@ -114,6 +114,12 @@ total earnings, losses included
    >>> aggregate_multiple([1000.0, 600.0, 400.0], [50.0, 40.0, -10.0])
    25.0
 
+A firm with a missing value or metric is left out of both sums; a group in
+which no firm has both is ``nan`` (missing), while a group whose total
+metric is zero or negative goes through the ``invalid`` policy, since its
+multiple is not meaningful. The columns of two DataFrames are separate
+groups, matched by label.
+
 The other fixes are to correct the average for the bias, or to use the
 inverse multiple (earnings yield), which is defined for every firm; pass
 ``exclude_nonpositive=False`` to describe a quantity that can be negative.
@@ -187,6 +193,13 @@ Sector and market regressions
        relative_difference     0.34
        Name: Coca-Cola, dtype: float64
 
+    :meth:`~investval.multiples.MultiplesRegression.predict` and
+    :meth:`~investval.multiples.MultiplesRegression.mispricing` accept the
+    fundamentals in the same forms: a DataFrame (columns picked by name), a
+    mapping or a row of such a table for one firm, or plain arrays (columns
+    in the order of the fit). The mispricing table keeps the firm labels of
+    the fundamentals, or else those of the multiples.
+
     Run over all firms in the market instead of one sector, the same
     regression is a *market regression*: it measures from market data how
     much higher growth or risk is worth, allows comparisons for firms in
@@ -210,6 +223,40 @@ The regressions printed in chapters 17 to 20 are available by name
 :func:`~investval.multiples.published_regression`) and can be evaluated for
 any firm with :func:`~investval.multiples.predicted_multiple`; each comes
 with its sample, date, source page and notes on the book's misprints.
+
+Numbers, arrays, Series and tables
+==================================
+
+Every formula of the subpackage is vectorised. Numbers give a number;
+arrays broadcast against each other with NumPy rules, so a column of costs
+of equity against a row of growth rates gives a sensitivity table; pandas
+inputs give pandas results that keep their labels and are paired by label,
+never by position:
+
+* two Series are aligned on their index, as in pandas arithmetic;
+* next to a DataFrame, a Series labels its columns (a growth rate per firm
+  when the columns are firms), or its rows when it is indexed by the row
+  labels of the table (a rate per scenario);
+* an array next to pandas inputs must broadcast to their shape and takes
+  their labels. A 2-D grid next to a Series has no labels for its second
+  axis, so it raises ``ValueError`` naming both inputs: pass a DataFrame,
+  or plain arrays for every input.
+
+.. code-block:: python
+
+   >>> import numpy as np
+   >>> from investval.multiples import pe_stable
+   >>> pe_stable(0.6, np.array([[0.08], [0.10]]), np.array([0.02, 0.03])).round(2)
+   array([[10.2 , 12.36],
+          [ 7.65,  8.83]])
+   >>> payout = pd.DataFrame(
+   ...     {"A": [0.5, 0.6], "B": [0.4, 0.3]}, index=["base", "bull"]
+   ... )
+   >>> growth = pd.Series({"B": 0.04, "A": 0.02})
+   >>> pe_stable(payout, 0.09, growth).round(2)
+            A     B
+   base  7.29  8.32
+   bull  8.74  6.24
 
 Where the functions are
 =======================

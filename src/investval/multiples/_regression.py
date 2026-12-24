@@ -36,8 +36,9 @@ import pandas as pd
 from scipy import stats
 
 from .._results import Result
-from .._validation import check_option, finalize, prepare
+from .._validation import check_option, finalize
 from ..base import BaseEstimator, RegressorMixin, check_is_fitted
+from ._inputs import prepare_inputs
 
 __all__ = [
     "MultiplesRegression",
@@ -378,13 +379,16 @@ class MultiplesRegression(RegressorMixin, BaseEstimator):
 
         Parameters
         ----------
-        X : pandas.DataFrame, pandas.Series, mapping or array_like
+        X : pandas.DataFrame, pandas.Series, mapping, float or array_like
             Fundamentals of the firms to price. A DataFrame needs the
             columns seen during :meth:`fit` (selected by name, in any
-            order). A mapping, or a Series indexed by the feature names,
-            describes a single firm. A 1-D array of length
-            ``n_features_in_`` is one firm when there are several
-            fundamentals.
+            order; other columns are ignored). A mapping, or a Series whose
+            index contains every feature name (a row of such a table),
+            describes a single firm; other entries are ignored. With a
+            single fundamental, any other Series, a 1-D array or a list
+            gives its value across firms and a number its value for one
+            firm. With several fundamentals, a 1-D array of length
+            ``n_features_in_`` is one firm.
 
         Returns
         -------
@@ -402,15 +406,27 @@ class MultiplesRegression(RegressorMixin, BaseEstimator):
         check_is_fitted(self)
         names = self._names()
         coef = self.coef_.to_numpy()
-        if isinstance(X, Mapping) or (
-            isinstance(X, pd.Series) and set(map(str, X.index)) == set(names)
-        ):
-            firm = {str(key): value for key, value in dict(X).items()}
+        if isinstance(X, Mapping):
+            firm = {str(key): value for key, value in X.items()}
             missing = [name for name in names if name not in firm]
             if missing:
                 raise ValueError(f"missing fundamentals: {missing}")
             row = np.array([float(firm[name]) for name in names])
             return float(self.intercept_ + row @ coef)
+        if isinstance(X, pd.Series):
+            labelled = X.set_axis([str(key) for key in X.index])
+            if set(names) <= set(labelled.index):
+                one = labelled[names].to_numpy(dtype=np.float64, na_value=np.nan)
+                return float(self.intercept_ + one @ coef)
+            if self.n_features_in_ != 1:
+                missing = [name for name in names if name not in labelled.index]
+                raise ValueError(
+                    "a Series is one firm, indexed by the feature names "
+                    f"(or one fundamental across firms for a model with a single "
+                    f"fundamental); X lacks the fundamentals {missing}"
+                )
+            across = X.to_numpy(dtype=np.float64, na_value=np.nan)
+            return pd.Series(self.intercept_ + across * coef[0], index=X.index)
         if isinstance(X, pd.DataFrame):
             columns = [str(c) for c in X.columns]
             missing = [name for name in names if name not in columns]
@@ -422,21 +438,19 @@ class MultiplesRegression(RegressorMixin, BaseEstimator):
                         f"X has {X.shape[1]} columns, but MultiplesRegression was "
                         f"fitted with {self.n_features_in_}"
                     )
-                values = X.to_numpy(dtype=np.float64)
+                table = X.to_numpy(dtype=np.float64, na_value=np.nan)
             else:
                 renamed = X.set_axis(columns, axis=1)
-                values = renamed[names].to_numpy(dtype=np.float64)
-            return pd.Series(self.intercept_ + values @ coef, index=X.index)
-        if isinstance(X, pd.Series):
-            if self.n_features_in_ != 1:
-                raise ValueError(
-                    "a Series is one firm when indexed by the feature names "
-                    f"{names}, or one fundamental across firms when the model has "
-                    "a single fundamental"
-                )
-            values = X.to_numpy(dtype=np.float64)
-            return pd.Series(self.intercept_ + values * coef[0], index=X.index)
+                table = renamed[names].to_numpy(dtype=np.float64, na_value=np.nan)
+            return pd.Series(self.intercept_ + table @ coef, index=X.index)
         values = np.asarray(X, dtype=np.float64)
+        if values.ndim == 0:
+            if self.n_features_in_ == 1:
+                return float(self.intercept_ + float(values) * coef[0])
+            raise ValueError(
+                "X is a single number, but MultiplesRegression was fitted with "
+                f"{self.n_features_in_} fundamentals"
+            )
         if values.ndim == 1:
             if self.n_features_in_ == 1:
                 return self.intercept_ + values * coef[0]
@@ -493,11 +507,13 @@ class MultiplesRegression(RegressorMixin, BaseEstimator):
 
         Parameters
         ----------
-        X : pandas.DataFrame or array_like
-            Fundamentals of the firms, as for :meth:`predict`.
-        y : pandas.Series or array_like
-            Actual multiples of the same firms (aligned on the index when
-            both are pandas objects).
+        X : pandas.DataFrame, pandas.Series, mapping or array_like
+            Fundamentals of the firms, in any form :meth:`predict` accepts.
+        y : pandas.Series, float or array_like
+            Actual multiples of the same firms: aligned on the index when
+            ``X`` gives a Series of predictions (a DataFrame or a Series of
+            firms) and ``y`` is a pandas object, paired by position
+            otherwise.
 
         Returns
         -------
@@ -506,37 +522,40 @@ class MultiplesRegression(RegressorMixin, BaseEstimator):
             predicted; positive means overvalued) and
             ``relative_difference`` (actual over predicted, minus one;
             ``nan`` when the predicted multiple is not positive, which the
-            book reports as not meaningful).
+            book reports as not meaningful). The index holds the firm labels
+            of ``X``, else those of ``y`` (as in :meth:`fit`), else positions.
+
+        Raises
+        ------
+        ValueError
+            If ``X`` and ``y`` pair by position and differ in length, or
+            as :meth:`predict`.
         """
         check_is_fitted(self)
-        frame, _ = _design(X)
-        if isinstance(X, (pd.DataFrame, pd.Series)):
-            frame.index = X.index
-        target = _target(y)
-        if isinstance(y, (pd.Series, pd.DataFrame)) and isinstance(
-            X, (pd.DataFrame, pd.Series)
-        ):
-            frame, target = frame.align(target, join="outer", axis=0)
-        else:
-            if frame.shape[0] != target.shape[0]:
-                raise ValueError(
-                    "X and y must have the same number of firms; got "
-                    f"{frame.shape[0]} and {target.shape[0]}"
-                )
-            target.index = frame.index
-        predicted = self.predict(frame)
+        predicted = self.predict(X)
+        target = _target(np.reshape(y, 1) if np.ndim(y) == 0 else y)
+        if isinstance(predicted, pd.Series):
+            if isinstance(y, (pd.Series, pd.DataFrame)):
+                predicted, target = predicted.align(target, join="outer")
+            elif len(target) == len(predicted):
+                target.index = predicted.index
+        fitted = np.atleast_1d(np.asarray(predicted, dtype=np.float64))
+        if fitted.shape != target.shape:
+            raise ValueError(
+                "X and y must have the same number of firms; got "
+                f"{fitted.size} and {target.size}"
+            )
         actual = target.to_numpy(dtype=np.float64)
-        fitted = predicted.to_numpy()
         with np.errstate(divide="ignore", invalid="ignore"):
             relative = np.where(fitted > 0.0, actual / fitted - 1.0, np.nan)
         return pd.DataFrame(
             {
                 "actual": actual,
-                "predicted": predicted.to_numpy(),
-                "difference": actual - predicted.to_numpy(),
+                "predicted": fitted,
+                "difference": actual - fitted,
                 "relative_difference": relative,
             },
-            index=frame.index,
+            index=target.index,
         )
 
 
@@ -1191,8 +1210,9 @@ class PublishedRegression(Result):
 
         Parameters
         ----------
-        fundamentals : mapping or pandas.DataFrame, optional
-            Values of the fundamentals, by name.
+        fundamentals : mapping, pandas.Series or pandas.DataFrame, optional
+            Values of the fundamentals, by name: one firm (a mapping or a
+            Series) or one row per firm (a DataFrame).
         **kwargs : float, array_like or pandas object
             Values of the fundamentals as keyword arguments.
 
@@ -1368,12 +1388,15 @@ def predicted_multiple(
         The regression: the name of a regression printed in the book (see
         :func:`published_regressions`), a :class:`PublishedRegression`, or
         coefficients by name with an optional ``"intercept"``.
-    fundamentals : mapping or pandas.DataFrame, optional
-        Values of the fundamentals by name; the columns of a DataFrame (one
-        row per firm) may include others, which are ignored.
+    fundamentals : mapping, pandas.Series or pandas.DataFrame, optional
+        Values of the fundamentals by name: a mapping or a Series (one firm,
+        such as a row of a table of firms) or a DataFrame (one row per
+        firm). Entries and columns that are not variables of the regression
+        are ignored.
     **kwargs : float, array_like or pandas object
         Values of the fundamentals as keyword arguments (combined with
-        ``fundamentals``).
+        ``fundamentals``); pandas objects are paired by label, as in the
+        formulas of :mod:`investval.multiples`.
 
     Returns
     -------
@@ -1386,6 +1409,8 @@ def predicted_multiple(
     TypeError
         If a fundamental of the regression is missing, or a keyword names a
         variable the regression does not have.
+    ValueError
+        If an array does not broadcast to the shape of the pandas inputs.
 
     See Also
     --------
@@ -1419,10 +1444,12 @@ def predicted_multiple(
         if isinstance(fundamentals, pd.DataFrame):
             frame_index = fundamentals.index
             values.update({str(c): fundamentals[c] for c in fundamentals.columns})
-        elif isinstance(fundamentals, Mapping):
+        elif isinstance(fundamentals, Mapping | pd.Series):
             values.update({str(k): v for k, v in fundamentals.items()})
         else:
-            raise TypeError("fundamentals must be a mapping or a pandas DataFrame")
+            raise TypeError(
+                "fundamentals must be a mapping, a pandas Series or a DataFrame"
+            )
     unknown = [name for name in kwargs if name not in terms]
     if unknown:
         raise TypeError(
@@ -1432,12 +1459,17 @@ def predicted_multiple(
     missing = [term for term in terms if term not in values]
     if missing:
         raise TypeError(f"missing fundamentals: {missing}")
-    prepared = prepare(*(values[term] for term in terms))
+    prepared = prepare_inputs(**{term: values[term] for term in terms})
     result: Any = np.float64(intercept)
     for term, value in zip(terms, prepared, strict=True):
         result = result + coef[term] * value
-    if frame_index is not None and not isinstance(result, (pd.Series, pd.DataFrame)):
-        result = pd.Series(
-            np.broadcast_to(result, (len(frame_index),)), index=frame_index
-        )
+    if frame_index is not None:
+        if isinstance(result, pd.Series):
+            # The columns of the table come in as Series named after a
+            # fundamental; the prediction is not that fundamental.
+            result = result.rename(None)
+        elif not isinstance(result, pd.DataFrame):
+            result = pd.Series(
+                np.broadcast_to(result, (len(frame_index),)), index=frame_index
+            )
     return finalize(result)

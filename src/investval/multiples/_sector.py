@@ -33,8 +33,9 @@ import pandas as pd
 
 from .._results import Result
 from .._typing import FloatLike
-from .._validation import apply_mask, as_1d, domain_check, finalize, prepare
+from .._validation import apply_mask, as_1d, domain_check, finalize
 from ..tvm import annuity_present_value
+from ._inputs import prepare_inputs
 
 __all__ = [
     "SubscriberBaseResult",
@@ -93,7 +94,7 @@ def value_per_unit(value: FloatLike, units: FloatLike) -> Any:
     >>> value_per_unit([50_000.0, 10_000.0], [500.0, 75.0]).round(2)
     array([100.  , 133.33])
     """
-    v, u = prepare(value, units)
+    v, u = prepare_inputs(value=value, units=units)
     mask = domain_check(u <= 0.0, "units must be positive")
     with np.errstate(divide="ignore", invalid="ignore"):
         result = v / u
@@ -155,7 +156,10 @@ def subscriber_value(
     >>> round(subscriber_value(100.0, 3, 0.15), 2)
     228.32
     """
-    return annuity_present_value(cash_flow, discount_rate, n_years)
+    cf, n, r = prepare_inputs(
+        cash_flow=cash_flow, n_years=n_years, discount_rate=discount_rate
+    )
+    return annuity_present_value(cf, r, n)
 
 
 @dataclass(frozen=True, repr=False)

@@ -30,6 +30,12 @@ specific to a sector. The book's four steps map onto this subpackage [1]_:
   :func:`value_per_unit`, :func:`subscriber_value`,
   :func:`subscriber_base_value`.
 
+The formulas are vectorised and pair pandas inputs by label: two Series on
+their index; next to a DataFrame, a Series on the columns of the table, or
+on its rows when it is indexed by the row labels. An array next to pandas
+inputs must broadcast to their shape (a 2-D grid next to a Series raises
+``ValueError``).
+
 References
 ----------
 .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),

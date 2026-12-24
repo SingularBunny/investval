@@ -366,3 +366,39 @@ class TestFutureMultiple:
         assert grid.shape == (2, 2)
         with pytest.raises(ValueError, match="discount_rate"):
             value_from_future_multiple(1.0, 10.0, -1.0, 5)
+
+    def test_distant_years_without_overflow_warning(self):
+        # Regression: (1 + r)^n overflowed with a RuntimeWarning; the value
+        # tends to zero, which is the answer.
+        assert value_from_future_multiple(4877.0, 0.82, 0.10, 1e4) == 0.0
+        out = value_from_future_multiple(4877.0, 0.82, 0.10, np.array([10, 1e4]))
+        assert out[1] == 0.0 and out[0] > 0.0
+
+
+class TestInputKinds:
+    """Pandas labels and broadcasting, the rules of the whole subpackage."""
+
+    def test_frame_and_series_pair_by_label(self):
+        pe = pd.DataFrame({"X": [20.0, 30.0], "Y": [10.0, 12.0]}, index=["r1", "r2"])
+        by_column = pd.Series({"Y": 0.05, "X": 0.10})
+        out = peg_ratio(pe, by_column)
+        assert out.loc["r1", "X"] == pytest.approx(2.0)
+        assert out.loc["r1", "Y"] == pytest.approx(2.0)
+        # A Series indexed by the row labels pairs with the rows.
+        by_row = pd.Series({"r2": 0.06, "r1": 0.10})
+        out = peg_ratio(pe, by_row)
+        assert list(out.columns) == ["X", "Y"]
+        assert out.loc["r2", "Y"] == pytest.approx(2.0)
+        assert out.loc["r1", "X"] == pytest.approx(2.0)
+
+    def test_series_with_a_grid_raises(self):
+        equity = pd.Series([100.0, 200.0], index=["a", "b"])
+        with pytest.raises(ValueError, match=r"debt has shape \(3, 1\).*equity"):
+            enterprise_value(equity, np.ones((3, 1)), 0.0)
+        with pytest.raises(ValueError, match="discount_rate has shape"):
+            value_from_future_multiple(
+                equity, 10.0, np.array([[0.08], [0.1], [0.12]]), 5
+            )
+        # Plain arrays give the grid.
+        grid = enterprise_value(equity.to_numpy(), np.ones((3, 1)), 0.0)
+        assert grid.shape == (3, 2)

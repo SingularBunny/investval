@@ -18,7 +18,10 @@ enterprise value to EBITDA, to invested capital and to sales.
 
 All functions are vectorised: inputs broadcast against each other, so a
 grid of growth rates and interest rates gives the sensitivity tables of
-the book's figures.
+the book's figures. Pandas inputs are paired by label: Series with Series
+on the index and, next to a DataFrame, a Series with the columns of the
+table (or with its rows, when the Series is indexed by the row labels); an
+array next to pandas inputs must broadcast to their shape.
 
 Families
     * price-earnings: :func:`pe_stable`, :func:`pe_two_stage`,
@@ -66,6 +69,7 @@ from .._validation import (
 from ..dcf import stable_payout_ratio as _stable_payout_ratio
 from ..dcf import stable_reinvestment_rate as _stable_reinvestment_rate
 from ._comparables import peg_ratio
+from ._inputs import prepare_inputs
 
 __all__ = [
     "brand_value",
@@ -314,7 +318,9 @@ def pe_stable(
     >>> round(pe_stable(0.60, 0.08, 0.03, forward=True), 2)
     12.0
     """
-    p, ke, g = prepare(payout_ratio, cost_of_equity, growth)
+    p, ke, g = prepare_inputs(
+        payout_ratio=payout_ratio, cost_of_equity=cost_of_equity, growth=growth
+    )
     mask = _stable_check(ke, g, "cost_of_equity", "growth")
     with np.errstate(divide="ignore", invalid="ignore"):
         result = p / (ke - g) if forward else p * (1.0 + g) / (ke - g)
@@ -436,18 +442,19 @@ def pe_two_stage(
     ... )
     18.04
     """
-    stable_payout = _stable_payout(stable_payout_ratio, stable_roe, stable_growth)
-    if stable_cost_of_equity is None:
-        stable_cost_of_equity = cost_of_equity
-    g, n, ke, gn, p, pn, ke_st = prepare(
-        high_growth,
-        n_years,
-        cost_of_equity,
-        stable_growth,
-        payout_ratio,
-        stable_payout,
-        stable_cost_of_equity,
+    g, n, ke, gn, p, pn, roe_n, ke_st = prepare_inputs(
+        high_growth=high_growth,
+        n_years=n_years,
+        cost_of_equity=cost_of_equity,
+        stable_growth=stable_growth,
+        payout_ratio=payout_ratio,
+        stable_payout_ratio=stable_payout_ratio,
+        stable_roe=stable_roe,
+        stable_cost_of_equity=stable_cost_of_equity,
     )
+    pn = _stable_payout(pn, roe_n, gn)
+    if ke_st is None:
+        ke_st = ke
     mask = _two_stage_checks(g, n, ke, gn, ke_st, "stable_cost_of_equity")
     result = _two_stage_factor(p, g, n, ke, pn, gn, ke_st)
     result = wrap_like(result, g, n, ke, gn, p, pn, ke_st)
@@ -502,7 +509,10 @@ def peg_stable(
     >>> round(peg_stable(0.60, 0.08, 0.03), 2)
     4.12
     """
-    return peg_ratio(pe_stable(payout_ratio, cost_of_equity, growth), growth)
+    p, ke, g = prepare_inputs(
+        payout_ratio=payout_ratio, cost_of_equity=cost_of_equity, growth=growth
+    )
+    return peg_ratio(pe_stable(p, ke, g), g)
 
 
 def peg_two_stage(
@@ -586,17 +596,27 @@ def peg_two_stage(
     ... )
     1.15
     """
-    pe = pe_two_stage(
-        high_growth,
-        n_years,
-        cost_of_equity,
-        stable_growth,
+    g, n, ke, gn, p, pn, roe_n, ke_st = prepare_inputs(
+        high_growth=high_growth,
+        n_years=n_years,
+        cost_of_equity=cost_of_equity,
+        stable_growth=stable_growth,
         payout_ratio=payout_ratio,
         stable_payout_ratio=stable_payout_ratio,
         stable_roe=stable_roe,
         stable_cost_of_equity=stable_cost_of_equity,
     )
-    return peg_ratio(pe, high_growth)
+    pe = pe_two_stage(
+        g,
+        n,
+        ke,
+        gn,
+        payout_ratio=p,
+        stable_payout_ratio=pn,
+        stable_roe=roe_n,
+        stable_cost_of_equity=ke_st,
+    )
+    return peg_ratio(pe, g)
 
 
 # ---------------------------------------------------------------------------
@@ -691,8 +711,11 @@ def pbv_stable(
     >>> round(pbv_stable(9 / 58, 0.11375, 0.05), 2)
     1.65
     """
-    payout = _fundamental_payout(payout_ratio, growth, roe)
-    return _stable_ratio(roe, payout, cost_of_equity, growth, forward, "cost_of_equity")
+    r, ke, g, p = prepare_inputs(
+        roe=roe, cost_of_equity=cost_of_equity, growth=growth, payout_ratio=payout_ratio
+    )
+    payout = _fundamental_payout(p, g, r)
+    return _stable_ratio(r, payout, ke, g, forward, "cost_of_equity")
 
 
 def pbv_two_stage(
@@ -788,19 +811,28 @@ def pbv_two_stage(
     >>> round(pbv_two_stage(0.12, 0.096, 5, 0.115, 0.08, stable_roe=0.12), 2)
     1.25
     """
-    payout = _fundamental_payout(payout_ratio, high_growth, roe)
-    stable_payout = _stable_payout(stable_payout_ratio, stable_roe, stable_growth)
-    if stable_cost_of_equity is None:
-        stable_cost_of_equity = cost_of_equity
+    r, g, n, ke, gn, p, pn, roe_n, ke_st = prepare_inputs(
+        roe=roe,
+        high_growth=high_growth,
+        n_years=n_years,
+        cost_of_equity=cost_of_equity,
+        stable_growth=stable_growth,
+        payout_ratio=payout_ratio,
+        stable_payout_ratio=stable_payout_ratio,
+        stable_roe=stable_roe,
+        stable_cost_of_equity=stable_cost_of_equity,
+    )
+    payout = _fundamental_payout(p, g, r)
+    stable_payout = _stable_payout(pn, roe_n, gn)
     return _two_stage_multiple(
-        roe,
+        r,
         payout,
-        high_growth,
-        n_years,
-        cost_of_equity,
+        g,
+        n,
+        ke,
         stable_payout,
-        stable_growth,
-        stable_cost_of_equity,
+        gn,
+        ke if ke_st is None else ke_st,
         "stable_cost_of_equity",
     )
 
@@ -876,9 +908,13 @@ def ps_stable(
     >>> round(ps_stable(0.05, 0.60, 0.08, 0.03), 4)
     0.618
     """
-    return _stable_ratio(
-        net_margin, payout_ratio, cost_of_equity, growth, forward, "cost_of_equity"
+    m, p, ke, g = prepare_inputs(
+        net_margin=net_margin,
+        payout_ratio=payout_ratio,
+        cost_of_equity=cost_of_equity,
+        growth=growth,
     )
+    return _stable_ratio(m, p, ke, g, forward, "cost_of_equity")
 
 
 def ps_two_stage(
@@ -980,18 +1016,27 @@ def ps_two_stage(
     ... )
     0.77
     """
-    stable_payout = _stable_payout(stable_payout_ratio, stable_roe, stable_growth)
-    if stable_cost_of_equity is None:
-        stable_cost_of_equity = cost_of_equity
+    m, g, n, ke, gn, p, pn, roe_n, ke_st = prepare_inputs(
+        net_margin=net_margin,
+        high_growth=high_growth,
+        n_years=n_years,
+        cost_of_equity=cost_of_equity,
+        stable_growth=stable_growth,
+        payout_ratio=payout_ratio,
+        stable_payout_ratio=stable_payout_ratio,
+        stable_roe=stable_roe,
+        stable_cost_of_equity=stable_cost_of_equity,
+    )
+    stable_payout = _stable_payout(pn, roe_n, gn)
     return _two_stage_multiple(
-        net_margin,
-        payout_ratio,
-        high_growth,
-        n_years,
-        cost_of_equity,
+        m,
+        p,
+        g,
+        n,
+        ke,
         stable_payout,
-        stable_growth,
-        stable_cost_of_equity,
+        gn,
+        ke if ke_st is None else ke_st,
         "stable_cost_of_equity",
     )
 
@@ -1067,14 +1112,13 @@ def ev_to_sales_stable(
     >>> round(ev_to_sales_stable(0.12, 0.035 / 0.12, 0.0774, 0.035), 2)
     2.0
     """
-    return _stable_ratio(
-        after_tax_operating_margin,
-        1.0 - _as_operand(reinvestment_rate),
-        cost_of_capital,
-        growth,
-        forward,
-        "cost_of_capital",
+    m, rir, kc, g = prepare_inputs(
+        after_tax_operating_margin=after_tax_operating_margin,
+        reinvestment_rate=reinvestment_rate,
+        cost_of_capital=cost_of_capital,
+        growth=growth,
     )
+    return _stable_ratio(m, 1.0 - rir, kc, g, forward, "cost_of_capital")
 
 
 def ev_to_sales_two_stage(
@@ -1176,20 +1220,27 @@ def ev_to_sales_two_stage(
     ... )
     3.51
     """
-    stable_rir = _stable_reinvestment(
-        stable_reinvestment_rate, stable_roc, stable_growth
+    m, g, n, kc, gn, rir, rir_n, roc_n, kc_st = prepare_inputs(
+        after_tax_operating_margin=after_tax_operating_margin,
+        high_growth=high_growth,
+        n_years=n_years,
+        cost_of_capital=cost_of_capital,
+        stable_growth=stable_growth,
+        reinvestment_rate=reinvestment_rate,
+        stable_reinvestment_rate=stable_reinvestment_rate,
+        stable_roc=stable_roc,
+        stable_cost_of_capital=stable_cost_of_capital,
     )
-    if stable_cost_of_capital is None:
-        stable_cost_of_capital = cost_of_capital
+    stable_rir = _stable_reinvestment(rir_n, roc_n, gn)
     return _two_stage_multiple(
-        after_tax_operating_margin,
-        1.0 - _as_operand(reinvestment_rate),
-        high_growth,
-        n_years,
-        cost_of_capital,
-        1.0 - _as_operand(stable_rir),
-        stable_growth,
-        stable_cost_of_capital,
+        m,
+        1.0 - rir,
+        g,
+        n,
+        kc,
+        1.0 - stable_rir,
+        gn,
+        kc if kc_st is None else kc_st,
         "stable_cost_of_capital",
     )
 
@@ -1268,20 +1319,17 @@ def brand_value(
     >>> round(famous, 2), round(generic, 2), round(brand_value(2500, famous, generic))
     (2.35, 0.77, 3960)
     """
-    s, b, g = prepare(revenue, branded_multiple, generic_multiple)
+    s, b, g = prepare_inputs(
+        revenue=revenue,
+        branded_multiple=branded_multiple,
+        generic_multiple=generic_multiple,
+    )
     return finalize((b - g) * s)
 
 
 # ---------------------------------------------------------------------------
 # Enterprise value to invested capital (ch. 19)
 # ---------------------------------------------------------------------------
-
-
-def _as_operand(x: Any) -> Any:
-    """Coerce a scalar or sequence for arithmetic, keeping pandas objects."""
-    if x is None or hasattr(x, "index"):
-        return x
-    return np.asarray(x, dtype=np.float64)
 
 
 def _fundamental_reinvestment(reinvestment_rate: Any, growth: Any, roc: Any) -> Any:
@@ -1361,10 +1409,14 @@ def ev_to_invested_capital_stable(
     >>> round(ev_to_invested_capital_stable(0.12, 0.10, 0.04), 4)
     1.3333
     """
-    rir = _fundamental_reinvestment(reinvestment_rate, growth, roc)
-    return _stable_ratio(
-        roc, 1.0 - _as_operand(rir), cost_of_capital, growth, forward, "cost_of_capital"
+    r, kc, g, rir = prepare_inputs(
+        roc=roc,
+        cost_of_capital=cost_of_capital,
+        growth=growth,
+        reinvestment_rate=reinvestment_rate,
     )
+    rir = _fundamental_reinvestment(rir, g, r)
+    return _stable_ratio(r, 1.0 - rir, kc, g, forward, "cost_of_capital")
 
 
 def ev_to_invested_capital_two_stage(
@@ -1456,21 +1508,28 @@ def ev_to_invested_capital_two_stage(
     ... )
     2.82
     """
-    rir = _fundamental_reinvestment(reinvestment_rate, high_growth, roc)
-    stable_rir = _stable_reinvestment(
-        stable_reinvestment_rate, stable_roc, stable_growth
+    r, g, n, kc, gn, rir, rir_n, roc_n, kc_st = prepare_inputs(
+        roc=roc,
+        high_growth=high_growth,
+        n_years=n_years,
+        cost_of_capital=cost_of_capital,
+        stable_growth=stable_growth,
+        reinvestment_rate=reinvestment_rate,
+        stable_reinvestment_rate=stable_reinvestment_rate,
+        stable_roc=stable_roc,
+        stable_cost_of_capital=stable_cost_of_capital,
     )
-    if stable_cost_of_capital is None:
-        stable_cost_of_capital = cost_of_capital
+    rir = _fundamental_reinvestment(rir, g, r)
+    stable_rir = _stable_reinvestment(rir_n, roc_n, gn)
     return _two_stage_multiple(
-        roc,
-        1.0 - _as_operand(rir),
-        high_growth,
-        n_years,
-        cost_of_capital,
-        1.0 - _as_operand(stable_rir),
-        stable_growth,
-        stable_cost_of_capital,
+        r,
+        1.0 - rir,
+        g,
+        n,
+        kc,
+        1.0 - stable_rir,
+        gn,
+        kc if kc_st is None else kc_st,
         "stable_cost_of_capital",
     )
 
@@ -1528,7 +1587,8 @@ def ev_to_fcff_stable(
     >>> round(ev_to_fcff_stable(0.10, 0.05), 6)
     20.0
     """
-    return _stable_ratio(1.0, 1.0, cost_of_capital, growth, forward, "cost_of_capital")
+    kc, g = prepare_inputs(cost_of_capital=cost_of_capital, growth=growth)
+    return _stable_ratio(1.0, 1.0, kc, g, forward, "cost_of_capital")
 
 
 def ev_to_after_tax_ebit_stable(
@@ -1585,14 +1645,12 @@ def ev_to_after_tax_ebit_stable(
     >>> round(ev_to_after_tax_ebit_stable(0.40, 0.10, 0.05), 6)
     12.0
     """
-    return _stable_ratio(
-        1.0,
-        1.0 - _as_operand(reinvestment_rate),
-        cost_of_capital,
-        growth,
-        forward,
-        "cost_of_capital",
+    rir, kc, g = prepare_inputs(
+        reinvestment_rate=reinvestment_rate,
+        cost_of_capital=cost_of_capital,
+        growth=growth,
     )
+    return _stable_ratio(1.0, 1.0 - rir, kc, g, forward, "cost_of_capital")
 
 
 def ev_to_ebit_stable(
@@ -1652,10 +1710,13 @@ def ev_to_ebit_stable(
     >>> round(ev_to_ebit_stable(0.40, 0.40, 0.10, 0.05), 6)
     7.2
     """
-    t, rir = prepare(tax_rate, reinvestment_rate)
-    return _stable_ratio(
-        1.0 - t, 1.0 - rir, cost_of_capital, growth, forward, "cost_of_capital"
+    t, rir, kc, g = prepare_inputs(
+        tax_rate=tax_rate,
+        reinvestment_rate=reinvestment_rate,
+        cost_of_capital=cost_of_capital,
+        growth=growth,
     )
+    return _stable_ratio(1.0 - t, 1.0 - rir, kc, g, forward, "cost_of_capital")
 
 
 def ev_to_ebitda_stable(
@@ -1752,13 +1813,17 @@ def ev_to_ebitda_stable(
     """
     if (reinvestment_to_ebitda is None) == (roc is None):
         raise ValueError("give exactly one of reinvestment_to_ebitda and roc")
-    t, da = prepare(tax_rate, depreciation_to_ebitda)
-    after_tax_ebit = (1.0 - t) * (1.0 - da)
-    if reinvestment_to_ebitda is None:
-        rir = _stable_reinvestment_rate(growth, roc)
-        cash_flow = after_tax_ebit * (1.0 - _as_operand(rir))
-    else:
-        cash_flow = after_tax_ebit - _as_operand(reinvestment_to_ebitda)
-    return _stable_ratio(
-        1.0, cash_flow, cost_of_capital, growth, forward, "cost_of_capital"
+    t, da, kc, g, reinvestment, r = prepare_inputs(
+        tax_rate=tax_rate,
+        depreciation_to_ebitda=depreciation_to_ebitda,
+        cost_of_capital=cost_of_capital,
+        growth=growth,
+        reinvestment_to_ebitda=reinvestment_to_ebitda,
+        roc=roc,
     )
+    after_tax_ebit = (1.0 - t) * (1.0 - da)
+    if reinvestment is None:
+        cash_flow = after_tax_ebit * (1.0 - _stable_reinvestment_rate(g, r))
+    else:
+        cash_flow = after_tax_ebit - reinvestment
+    return _stable_ratio(1.0, cash_flow, kc, g, forward, "cost_of_capital")

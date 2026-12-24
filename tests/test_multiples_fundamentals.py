@@ -904,3 +904,180 @@ class TestEVToEBITDA:
             assert np.isnan(ev_to_ebitda_stable(0.36, 0.2, 0.1, 0.05, roc=0.0))
         with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
             assert np.isnan(ev_to_ebit_stable(0.3, 0.4, 0.04, 0.05))
+
+
+# Functions of the module with their positional inputs, for the kinds tests
+# below; the two-stage functions with ``n_years=0`` equal the stable ones with
+# ``forward=False``.
+TWO_STAGE_AT_ZERO = {
+    "pe": (
+        lambda x, g: pe_two_stage(
+            0.1, 0, 0.09, g, payout_ratio=0.3, stable_payout_ratio=x
+        ),
+        lambda x, g: pe_stable(x, 0.09, g),
+    ),
+    "pbv": (
+        lambda x, g: pbv_two_stage(
+            x, 0.1, 0, 0.09, g, payout_ratio=0.5, stable_payout_ratio=0.5
+        ),
+        lambda x, g: pbv_stable(x, 0.09, g, payout_ratio=0.5, forward=False),
+    ),
+    "ps": (
+        lambda x, g: ps_two_stage(
+            x, 0.1, 0, 0.09, g, payout_ratio=0.5, stable_payout_ratio=0.5
+        ),
+        lambda x, g: ps_stable(x, 0.5, 0.09, g),
+    ),
+    "ev_to_sales": (
+        lambda x, g: ev_to_sales_two_stage(
+            x, 0.1, 0, 0.09, g, reinvestment_rate=0.4, stable_reinvestment_rate=0.4
+        ),
+        lambda x, g: ev_to_sales_stable(x, 0.4, 0.09, g, forward=False),
+    ),
+    "ev_to_invested_capital": (
+        lambda x, g: ev_to_invested_capital_two_stage(
+            x, 0.1, 0, 0.09, g, reinvestment_rate=0.4, stable_reinvestment_rate=0.4
+        ),
+        lambda x, g: ev_to_invested_capital_stable(
+            x, 0.09, g, reinvestment_rate=0.4, forward=False
+        ),
+    ),
+}
+
+
+class TestInputKinds:
+    """Lists, nullable dtypes and pandas labels across the module."""
+
+    def test_sequences_for_reinvestment_rates(self):
+        # Regression: lists and tuples failed with "unsupported operand type(s)
+        # for -: 'float' and 'list'" (arithmetic before the inputs were coerced).
+        for rates in ([0.3, 0.4], (0.3, 0.4)):
+            expected = ev_to_sales_stable(0.12, np.array(rates), 0.0774, 0.035)
+            assert_allclose(ev_to_sales_stable(0.12, rates, 0.0774, 0.035), expected)
+        assert_allclose(
+            ev_to_after_tax_ebit_stable([0.4, 0.5], 0.10, 0.05), [12.0, 10.0]
+        )
+        assert_allclose(
+            ev_to_invested_capital_stable(
+                0.12, 0.10, 0.04, reinvestment_rate=[0.3, 0.4]
+            ),
+            [0.12 * 0.7 / 0.06, 0.12 * 0.6 / 0.06],
+        )
+        two_stage = {
+            "high": lambda rir: ev_to_sales_two_stage(
+                0.1443, 0.096, 10, 0.0803, 0.035, reinvestment_rate=rir, stable_roc=0.12
+            ),
+            "stable": lambda rir: ev_to_sales_two_stage(
+                0.1443,
+                0.096,
+                10,
+                0.0803,
+                0.035,
+                reinvestment_rate=0.6,
+                stable_reinvestment_rate=rir,
+            ),
+            "capital": lambda rir: ev_to_invested_capital_two_stage(
+                0.15, 0.12, 10, 0.10, 0.04, reinvestment_rate=rir, stable_roc=0.12
+            ),
+        }
+        for func in two_stage.values():
+            assert_allclose(func([0.6, 0.3]), [func(0.6), func(0.3)])
+
+    @pytest.mark.parametrize("family", sorted(TWO_STAGE_AT_ZERO))
+    def test_frame_and_series_pair_by_label(self, family):
+        # Regression: the two-stage functions computed on raw arrays paired a
+        # Series with the columns of a DataFrame by position, so a Series in
+        # another order than the columns gave the numbers of the wrong column.
+        two_stage, stable = TWO_STAGE_AT_ZERO[family]
+        table = pd.DataFrame({"X": [0.5, 0.6], "Y": [0.4, 0.3]}, index=["r1", "r2"])
+        growth = pd.Series({"Y": 0.04, "X": 0.02})
+        out = two_stage(table, growth)
+        assert isinstance(out, pd.DataFrame)
+        assert list(out.index) == ["r1", "r2"]
+        assert list(out.columns) == ["X", "Y"]
+        for row in out.index:
+            for column in out.columns:
+                assert out.loc[row, column] == pytest.approx(
+                    two_stage(table.loc[row, column], growth[column])
+                )
+        pd.testing.assert_frame_equal(out, stable(table, growth))
+
+    def test_series_labelling_rows_of_a_frame(self):
+        # A Series indexed by the row labels of a table pairs with its rows
+        # (the rule apply_mask follows); pandas arithmetic alone would give a
+        # table of nan with the union of the labels as columns.
+        table = pd.DataFrame({"X": [0.5, 0.6], "Y": [0.4, 0.3]}, index=["r1", "r2"])
+        growth = pd.Series({"r2": 0.04, "r1": 0.02})
+        for two_stage, stable in TWO_STAGE_AT_ZERO.values():
+            out = two_stage(table, growth)
+            assert list(out.columns) == ["X", "Y"]
+            assert out.loc["r2", "Y"] == pytest.approx(two_stage(0.3, 0.04))
+            pd.testing.assert_frame_equal(out, stable(table, growth))
+
+    def test_frame_with_series_of_other_labels(self):
+        # Labels missing from one input give nan there, as in pandas.
+        table = pd.DataFrame({"X": [0.5, 0.6], "Y": [0.4, 0.3]}, index=["r1", "r2"])
+        growth = pd.Series({"Y": 0.04, "Z": 0.02})
+        out = pe_two_stage(
+            0.1, 0, 0.09, growth, payout_ratio=0.3, stable_payout_ratio=table
+        )
+        assert list(out.columns) == ["X", "Y", "Z"]
+        assert out["X"].isna().all() and out["Z"].isna().all()
+        assert out.loc["r1", "Y"] == pytest.approx(pe_stable(0.4, 0.09, 0.04))
+        pd.testing.assert_frame_equal(out, pe_stable(table, 0.09, growth))
+
+    def test_mask_of_one_column(self):
+        # Only the column whose growth violates the domain becomes nan.
+        table = pd.DataFrame({"X": [0.5, 0.6], "Y": [0.4, 0.3]}, index=["r1", "r2"])
+        growth = pd.Series({"Y": 0.10, "X": 0.02})
+        with iv.config_context(invalid="nan"):
+            for two_stage, stable in TWO_STAGE_AT_ZERO.values():
+                for out in (two_stage(table, growth), stable(table, growth)):
+                    assert out["Y"].isna().all()
+                    assert out["X"].notna().all()
+
+    def test_nullable_dtypes(self):
+        growth = pd.Series([0.03, None, 0.02], dtype="Float64", index=list("abc"))
+        for out in (
+            pe_stable(0.5, 0.08, growth),
+            pe_two_stage(
+                growth, 5, 0.08, 0.03, payout_ratio=0.5, stable_payout_ratio=0.6
+            ),
+            ev_to_sales_stable(0.12, growth * 10, 0.0774, 0.035),
+        ):
+            assert out.dtype == np.float64
+            assert list(out.index) == ["a", "b", "c"]
+            assert np.isnan(out["b"]) and np.isfinite(out["a"])
+
+    def test_array_next_to_a_frame(self):
+        # An array broadcasts to the shape of a table with NumPy rules and
+        # takes its labels, in pandas arithmetic and raw-array formulas alike.
+        table = pd.DataFrame({"X": [0.5, 0.6], "Y": [0.4, 0.3]}, index=["r1", "r2"])
+        for growth in (np.array([0.02]), np.array([[0.02, 0.04]]), [0.02, 0.04]):
+            for two_stage, stable in TWO_STAGE_AT_ZERO.values():
+                out = two_stage(table, growth)
+                assert isinstance(out, pd.DataFrame)
+                pd.testing.assert_frame_equal(out, stable(table, growth))
+
+    def test_series_with_a_grid_raises(self):
+        # A Series has labels for one axis only: a 2-D grid of another shape
+        # next to it is a structural error named after both parameters.
+        grid = np.array([[0.10], [0.115], [0.13]])
+        growth = pd.Series([0.02, 0.03], index=["a", "b"])
+        with pytest.raises(
+            ValueError, match=r"cost_of_equity has shape \(3, 1\).*growth"
+        ):
+            pe_stable(0.5, grid, growth)
+        with pytest.raises(ValueError, match=r"cost_of_equity.*high_growth, a pandas"):
+            pe_two_stage(
+                growth, 5, grid, 0.08, payout_ratio=0.2, stable_payout_ratio=0.5
+            )
+        table = pd.DataFrame({"X": [0.5, 0.6], "Y": [0.4, 0.3]})
+        with pytest.raises(ValueError, match="stable_payout_ratio, a pandas DataFrame"):
+            pe_two_stage(
+                0.1, 5, grid, 0.03, payout_ratio=0.2, stable_payout_ratio=table
+            )
+        with pytest.raises(ValueError, match="does not broadcast"):
+            ev_to_sales_stable(growth, [0.3, 0.4, 0.5], 0.09, 0.03)
+        # The same grid with plain arrays is a sensitivity table.
+        assert pe_stable(0.5, grid, growth.to_numpy()).shape == (3, 2)

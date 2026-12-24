@@ -126,6 +126,11 @@ def test_describe_structural_errors():
         describe_multiples(["a", "b"])
     with pytest.raises(TypeError, match="upper_limit"):
         describe_multiples([1.0, 2.0], upper_limit="500")
+    # Regression: a table without columns failed inside the result class
+    # ("missing 10 required positional arguments"); pandas' describe raises
+    # ValueError for it too.
+    with pytest.raises(ValueError, match="no columns"):
+        describe_multiples(pd.DataFrame(index=range(3)))
 
 
 def test_summary_and_series_views():
@@ -182,6 +187,48 @@ def test_aggregate_multiple_shape_mismatch():
         aggregate_multiple([1.0, 2.0], [1.0, 2.0, 3.0])
     with pytest.raises(ValueError, match="dimensional"):
         aggregate_multiple(1.0, 2.0)
+    # A Series of firms is not broadcast against a table: the sums run over
+    # the firms of each column, so the two inputs must have the same shape.
+    table = pd.DataFrame({"x": [10.0, 20.0], "y": [5.0, 5.0]})
+    with pytest.raises(ValueError, match="not broadcast"):
+        aggregate_multiple(table, pd.Series([1.0, 2.0]))
+
+
+def test_aggregate_multiple_group_without_firms_is_missing():
+    # Regression: a group in which no firm has both numbers (all missing)
+    # raised "the aggregated metric must be positive" under the default
+    # policy; missing data give nan without a warning.
+    assert np.isnan(aggregate_multiple([np.nan, 1.0], [5.0, np.nan]))
+    value = pd.DataFrame({"software": [900.0, 300.0], "retail": [1.0, 2.0]})
+    metric = pd.DataFrame({"software": [30.0, -10.0], "steel": [5.0, 6.0]})
+    out = aggregate_multiple(value, metric)
+    assert out["software"] == pytest.approx(60.0)
+    assert out[["retail", "steel"]].isna().all()
+    with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+        aggregate_multiple([1.0, np.nan], [-1.0, 2.0])
+
+
+def test_aggregate_multiple_pairs_arrays_by_position():
+    # Arrays carry no labels: next to a DataFrame they pair by position, as
+    # in pandas arithmetic. The orders of the two calls below differ because
+    # ``to_numpy`` keeps the column order of each table.
+    market_cap = pd.DataFrame({"software": [900.0, 300.0], "chem": [500.0, 700.0]})
+    net_income = pd.DataFrame({"chem": [40.0, 50.0], "software": [30.0, -10.0]})
+    by_label = aggregate_multiple(market_cap, net_income)
+    assert by_label.to_dict() == pytest.approx({"software": 60.0, "chem": 1200 / 90})
+    same_order = net_income[list(market_cap.columns)]
+    pd.testing.assert_series_equal(
+        aggregate_multiple(market_cap, same_order.to_numpy()),
+        by_label[["software", "chem"]],
+    )
+    pd.testing.assert_series_equal(
+        aggregate_multiple(market_cap.to_numpy(), same_order),
+        by_label[["software", "chem"]],
+    )
+    positional = aggregate_multiple(market_cap, net_income.to_numpy())
+    assert positional.to_dict() == pytest.approx(
+        (market_cap.sum() / net_income.to_numpy().sum(axis=0)).to_dict()
+    )
 
 
 @given(

@@ -173,6 +173,72 @@ def test_pandas_inputs_align_on_labels(beverage_regression):
     assert_allclose(est.coef_, beverage_regression.coef_)
 
 
+def test_mispricing_keeps_the_labels_of_y_for_array_fundamentals():
+    # Regression: fit labels the residuals with the firms of y when X is an
+    # array, but mispricing replaced them with the positions 0, 1, ...
+    X = BEVERAGES[["standard_deviation", "growth"]].to_numpy()
+    est = MultiplesRegression().fit(X, BEVERAGES["pe"])
+    table = est.mispricing(X, BEVERAGES["pe"])
+    assert list(table.index) == list(est.residuals_.index) == list(BEVERAGES.index)
+    assert_allclose(table["difference"], est.residuals_)
+
+
+def test_mispricing_accepts_what_predict_accepts(beverage_regression):
+    # Regression: mispricing renamed array columns x0, x1, ... and then
+    # raised "X lacks the fundamentals" for a model fitted on a DataFrame.
+    X = BEVERAGES[["standard_deviation", "growth"]]
+    expected = beverage_regression.mispricing(X, BEVERAGES["pe"])
+    table = beverage_regression.mispricing(X.to_numpy(), BEVERAGES["pe"].to_numpy())
+    assert list(table.index) == list(range(len(X)))
+    assert_allclose(table.to_numpy(), expected.to_numpy())
+    single = MultiplesRegression().fit(BEVERAGES["growth"], BEVERAGES["pe"])
+    reference = single.mispricing(BEVERAGES["growth"], BEVERAGES["pe"])
+    unnamed = pd.Series(BEVERAGES["growth"].to_numpy(), index=BEVERAGES.index)
+    for X1, y1 in (
+        (unnamed, BEVERAGES["pe"]),
+        (BEVERAGES[["growth"]], BEVERAGES["pe"]),
+        (BEVERAGES["growth"].to_numpy(), BEVERAGES["pe"].to_numpy()),
+    ):
+        assert_allclose(single.mispricing(X1, y1).to_numpy(), reference.to_numpy())
+    # One firm, as a mapping, and its actual multiple.
+    one = beverage_regression.mispricing(
+        {"standard_deviation": 0.3551, "growth": 0.19}, 44.33
+    )
+    assert one.shape == (1, 4)
+    assert one["predicted"].iloc[0] == pytest.approx(32.97, abs=0.005)
+
+
+def test_series_with_the_feature_names_is_one_firm(beverage_regression):
+    # Regression: a firm given as a row of a table (feature names plus other
+    # fields) was read as one fundamental across firms by a model with a
+    # single fundamental, and rejected by a model with two.
+    row = BEVERAGES.loc["Coca-Cola"]
+    assert list(row.index) == ["pe", "growth", "standard_deviation"]
+    expected = beverage_regression.predict(row.to_dict())
+    assert beverage_regression.predict(row) == pytest.approx(expected)
+    single = MultiplesRegression().fit(BEVERAGES[["growth"]], BEVERAGES["pe"])
+    out = single.predict(row)
+    assert isinstance(out, float)
+    assert out == pytest.approx(single.intercept_ + single.coef_["growth"] * 0.19)
+    # A single number is one firm for a model with one fundamental.
+    assert single.predict(0.19) == pytest.approx(out)
+    assert isinstance(single.predict(0.19), float)
+    with pytest.raises(ValueError, match="2 fundamentals"):
+        beverage_regression.predict(0.19)
+    with pytest.raises(ValueError, match="standard_deviation"):
+        beverage_regression.predict(pd.Series({"growth": 0.19, "pe": 40.0}))
+
+
+def test_predict_nullable_dtypes(beverage_regression):
+    X = BEVERAGES[["standard_deviation", "growth"]].astype("Float64")
+    X.iloc[0, 0] = pd.NA
+    out = beverage_regression.predict(X)
+    assert out.dtype == np.float64
+    assert np.isnan(out.iloc[0]) and np.isfinite(out.iloc[1:]).all()
+    row = X.iloc[1]
+    assert beverage_regression.predict(row) == pytest.approx(out.iloc[1])
+
+
 def test_no_intercept():
     X = BEVERAGES[["growth"]]
     est = MultiplesRegression(fit_intercept=False).fit(X, BEVERAGES["pe"])
@@ -769,6 +835,39 @@ class TestPublishedRegressions:
         )
         assert constant.to_dict() == {"p": 2.0, "q": 2.0}
 
+    def test_predicted_multiple_for_a_table_of_firms(self):
+        # Regression: the prediction for a DataFrame of firms was named after
+        # one of its columns ("roe"), and a firm given as a Series (a row of
+        # such a table) was rejected.
+        coef = {"intercept": 1.0, "roe": 10.0, "beta": 2.0}
+        firms = pd.DataFrame({"roe": [0.1, 0.2], "beta": [1.0, 1.2]}, index=["a", "b"])
+        for out in (
+            predicted_multiple(coef, firms, beta=[2.0, 1.0]),
+            published_regression("pbv_oil_2000").predict(firms),
+        ):
+            assert out.name is None
+            assert list(out.index) == ["a", "b"]
+        reordered = predicted_multiple(
+            coef, firms, beta=pd.Series({"b": 2.0, "a": 1.0})
+        )
+        assert reordered.to_dict() == pytest.approx({"a": 4.0, "b": 7.0})
+        assert predicted_multiple(coef, firms.loc["b"]) == pytest.approx(5.4)
+        with pytest.raises(ValueError, match="beta has shape"):
+            predicted_multiple(coef, firms, beta=np.ones((3, 1)))
+
+    def test_registry_is_not_shared(self):
+        # The objects returned are copies: changing them leaves the registry
+        # (and later calls) unchanged.
+        reg = published_regression("pe_us_2011")
+        reg.coefficients["growth"] = 0.0
+        reg.t_statistics.iloc[:] = 0.0
+        table = published_regressions()
+        table.loc["pe_us_2011", "r2"] = 0.0
+        fresh = published_regression("pe_us_2011")
+        assert fresh.coefficients["growth"] == 83.56
+        assert fresh.t_statistics["growth"] == 16.93
+        assert published_regressions().loc["pe_us_2011", "r2"] == fresh.r2
+
     def test_predicted_multiple_errors(self):
         with pytest.raises(TypeError, match="missing"):
             predicted_multiple({"intercept": 1.0, "roe": 10.0})
@@ -781,3 +880,16 @@ class TestPublishedRegressions:
 def test_mismatch_quadrant_all_missing():
     out = mismatch_quadrant([np.nan, 1.0], [0.1, np.nan])
     assert list(out) == [None, None]
+
+
+def test_mismatch_quadrant_missing_cutoff():
+    # Regression: a nan cutoff compared False with every multiple and put
+    # every firm in a "low multiple" quadrant; a missing cutoff leaves the
+    # quadrants unknown (None), as missing values do.
+    pbv = pd.Series({"A": 0.8, "B": 3.0, "C": 2.5, "D": 1.0})
+    roe = pd.Series({"D": 0.05, "C": 0.20, "B": 0.06, "A": 0.18})
+    out = mismatch_quadrant(pbv, roe, multiple_cutoff=float("nan"))
+    assert list(out.index) == ["A", "B", "C", "D"]
+    assert out.isna().all()
+    out = mismatch_quadrant(pbv, roe, fundamental_cutoff=np.nan)
+    assert out.isna().all()
