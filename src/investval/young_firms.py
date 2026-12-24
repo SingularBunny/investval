@@ -4,7 +4,7 @@ Young firms have little history, often no profits and few comparable firms,
 but the book holds that the principles of valuation do not change: the value
 of a young firm is the present value of its expected cash flows, estimated
 with more help from the market and the industry than from the firm's own
-past. The chapter offers two approaches.
+past. The chapter offers two approaches [1]_.
 
 * **The venture capital method.** Earnings expected in the year after an
   initial public offering times the multiple of public firms give an *exit

@@ -20,7 +20,7 @@ from investval.cost_of_capital import (
     wacc,
 )
 from investval.datasets import load_rating_table
-from investval.dcf import stable_reinvestment_rate
+from investval.dcf import VotingSharesResult, stable_reinvestment_rate
 from investval.exceptions import ConvergenceError, InvalidInputWarning
 from investval.growth import fundamental_growth_ebit, reinvestment_rate
 from investval.options import black_scholes_put
@@ -32,7 +32,6 @@ from investval.private_firms import (
     PrivateFirmEarningsResult,
     PrivateFirmResult,
     StagedValueResult,
-    VotingSharesResult,
     adjust_private_firm_earnings,
     adjust_transaction_multiple,
     after_personal_tax_cost_of_equity,

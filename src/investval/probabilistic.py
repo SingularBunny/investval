@@ -2,7 +2,7 @@ r"""Probabilistic valuation: scenario analysis, decision trees and simulation (c
 
 A discounted cash flow valuation compresses risk into one number, a
 discount rate or an expected cash flow. The probabilistic approaches of the
-book's chapter 33 show instead what the asset is worth across outcomes:
+book's chapter 33 show instead what the asset is worth across outcomes [1]_:
 
 * **scenario analysis** (:func:`scenario_value`) values the asset under a
   few scenarios, from best to worst case, and, when the scenarios cover all

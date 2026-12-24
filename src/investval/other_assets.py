@@ -1,7 +1,7 @@
 r"""Valuing other assets: franchises, key persons, copyrights, collectibles (book chapter 27).
 
 Every asset can be valued with the tools of the rest of the book; what
-changes is which tool fits. The chapter sorts assets into three groups:
+changes is which tool fits. The chapter sorts assets into three groups [1]_:
 
 1. **Assets that generate cash flows** - a franchise or licence (a New York
    taxi medallion), a business built around a person (a dental practice, a

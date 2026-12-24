@@ -8,7 +8,7 @@ with dividends and personal with business expenses, and a stake cannot be
 sold quickly. What the firm is worth also depends on who buys it: an
 undiversified individual, a public firm, the stock market in an initial
 public offering (IPO) or a venture capitalist (book table 24.2,
-:func:`private_firm_valuation_inputs`).
+:func:`private_firm_valuation_inputs`) [1]_.
 
 Discount rates:
 
@@ -94,7 +94,6 @@ from .cost_of_capital import (
 )
 from .dcf import (
     DCFResult,
-    VotingSharesResult,
     discount_cash_flows,
     distress_adjusted_value,
     voting_share_values,
@@ -111,7 +110,6 @@ __all__ = [
     "PrivateFirmEarningsResult",
     "PrivateFirmResult",
     "StagedValueResult",
-    "VotingSharesResult",
     "adjust_private_firm_earnings",
     "adjust_transaction_multiple",
     "after_personal_tax_cost_of_equity",

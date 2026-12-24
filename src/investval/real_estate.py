@@ -6,7 +6,7 @@ discounted at a rate that reflects their risk. What differs is practice:
 the cash flows are rents net of vacancies, operating expenses and capital
 maintenance; the discount rate is hard to measure because properties do
 not trade often; a building's life is finite, although its land is not;
-and appraisers lean on capitalization rates and comparable sales (ch. 26).
+and appraisers lean on capitalization rates and comparable sales (ch. 26) [1]_.
 
 * **Discount rates** - :func:`property_cost_of_capital` (beta of the
   property class levered at the property's debt ratio, with the total beta

@@ -5,7 +5,7 @@ run today (the *status quo* value); a buyer who can manage it better adds
 the *value of control*; a buyer whose combination with the target makes
 more money than the two apart adds the *value of synergy*. Together they
 set the most a buyer can pay, and the price paid decides who keeps the
-value created (ch. 25):
+value created (ch. 25) [1]_:
 
 .. math::
 

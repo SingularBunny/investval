@@ -2,7 +2,7 @@ r"""Value enhancement: the DCF view, economic value added and CFROI (ch. 31-32).
 
 A firm's value is the present value of the cash flows of its assets in place
 and of its future growth, discounted at the cost of capital. An action
-creates value only if it changes one of four inputs (ch. 31):
+creates value only if it changes one of four inputs (ch. 31) [1]_:
 
 * the cash flows from assets in place (operating efficiency, taxes,
   maintenance capital expenditure, working capital, divesting or

@@ -5,7 +5,7 @@ valuation: growth rates cannot be applied to negative earnings, the
 fundamentals of growth (return on capital, reinvestment rate) are computed
 from those earnings, taxes depend on accumulated losses and the firm may not
 survive as a going concern. The chapter's remedy depends on *why* earnings
-are negative:
+are negative [1]_:
 
 ==========================================  ==========================================
 Cause                                       Remedy and functions

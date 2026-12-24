@@ -7,7 +7,7 @@ cost of capital cannot be estimated; regulators set the equity capital the
 firm must hold and restrict what it may invest in; and reinvestment does not
 show up as capital expenditure or working capital, so free cash flows
 cannot be measured the usual way. The book's answer is to value the
-**equity** directly and to redefine reinvestment.
+**equity** directly and to redefine reinvestment [1]_.
 
 * **Dividend discount models.** Dividends are observable and, over time, a
   financial firm pays out what it can afford after meeting its capital

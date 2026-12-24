@@ -2,7 +2,7 @@
 
 Relative valuation prices an asset from the prices of similar assets,
 scaled by a common measure: earnings, book value, revenue or a measure
-specific to a sector. The book's four steps map onto this subpackage:
+specific to a sector. The book's four steps map onto this subpackage [1]_:
 
 * definitions (ch. 17): :func:`enterprise_value`,
   :func:`is_consistent_multiple`, :func:`ev_to_ebitda_cross_holdings`,
