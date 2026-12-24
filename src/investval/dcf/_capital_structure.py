@@ -50,6 +50,7 @@ import pandas as pd
 from .._results import Result
 from .._typing import FloatLike
 from .._validation import (
+    align_pandas,
     apply_mask,
     as_1d,
     check_option,
@@ -304,6 +305,26 @@ def _resolve_table(table: str | pd.DataFrame) -> pd.DataFrame:
     return load_rating_table(table)
 
 
+def _broadcast_like_pandas(*args: Any) -> tuple[Any, list[np.ndarray]]:
+    """Broadcast inputs as pandas arithmetic would and return raw arrays.
+
+    Returns a zero-filled template with the labels and shape of the result
+    (a Series next to a DataFrame labels its columns; a label missing from
+    one input gives ``nan`` in that input) and every input as a float array
+    of that shape, for computations that need ``np.where`` or loops.
+    """
+    with np.errstate(invalid="ignore", over="ignore"):
+        template = args[0] * 0.0
+        for x in args[1:]:
+            template = template + x * 0.0
+    if is_pandas(template):
+        template = template.fillna(0.0)
+    else:
+        template = np.zeros(np.shape(template))
+    arrays = [np.asarray(x + template, dtype=np.float64) for x in args]
+    return template, arrays
+
+
 # ---------------------------------------------------------------------------
 # Formulas
 # ---------------------------------------------------------------------------
@@ -408,7 +429,9 @@ def interest_tax_rate(
     -------
     float, ndarray or pandas object
         Effective tax rate on interest, for the after-tax cost of debt and
-        for relevering the beta.
+        for relevering the beta; ``nan`` where an input is missing. Pandas
+        inputs align as in pandas arithmetic (a Series next to a DataFrame
+        labels its columns).
 
     See Also
     --------
@@ -429,13 +452,13 @@ def interest_tax_rate(
     0.3452
     """
     e, i, t = prepare(ebit, interest_expense, tax_rate)
-    ea, ia, ta = np.broadcast_arrays(
-        *(np.asarray(x, dtype=np.float64) for x in (e, i, t))
-    )
+    template, (ea, ia, ta) = _broadcast_like_pandas(e, i, t)
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = np.where(ia > 0.0, np.maximum(ea, 0.0) / ia, 1.0)
-    result = ta * np.minimum(ratio, 1.0)
-    return wrap_like(result, e, i, t)
+        result = ta * np.minimum(ratio, 1.0)
+    # A missing input gives a missing rate (np.where reads nan > 0 as False).
+    result = np.where(np.isnan(ea) | np.isnan(ia) | np.isnan(ta), np.nan, result)
+    return wrap_like(result, template)
 
 
 def synthetic_cost_of_debt(
@@ -477,13 +500,18 @@ def synthetic_cost_of_debt(
     -------
     SyntheticDebtResult
         Rating, spread, pre-tax cost of debt, interest expense, coverage
-        ratio and the number of passes, each of the kind of the inputs.
+        ratio and the number of passes, each of the kind of the inputs
+        (pandas inputs align as in pandas arithmetic). A missing input gives
+        a missing (``None``) rating and ``nan`` amounts.
 
     Raises
     ------
     ValueError
         If ``max_iterations`` is not a positive integer, or the debt is
         negative and the ``invalid`` option is ``"raise"``.
+    ConvergenceError
+        If the rating still changes after ``max_iterations`` passes (only
+        possible with fewer passes than ratings in the table).
 
     See Also
     --------
@@ -522,13 +550,11 @@ def synthetic_cost_of_debt(
         )
     frame = _resolve_table(table)
     e, d, rf = prepare(ebit, debt, riskfree_rate)
-    mask = domain_check(d < 0.0, "debt must be non-negative")
-    ea, da, ra = np.broadcast_arrays(
-        *(np.asarray(x, dtype=np.float64) for x in (e, d, rf))
-    )
+    template, (ea, da, ra) = _broadcast_like_pandas(e, d, rf)
+    mask = domain_check(da < 0.0, "debt must be non-negative")
     shape = ea.shape
     ea, da, ra = ea.ravel(), da.ravel(), ra.ravel()
-    bad = np.broadcast_to(np.asarray(False if mask is None else mask), shape).ravel()
+    bad: np.ndarray = np.zeros(ea.shape, dtype=bool) if mask is None else np.ravel(mask)
     bad = bad | ~np.isfinite(ea) | ~np.isfinite(da) | ~np.isfinite(ra)
     top = float(synthetic_default_spread(np.inf, table=frame))
     spread = np.where(bad, np.nan, top)
@@ -552,20 +578,24 @@ def synthetic_cost_of_debt(
         done |= stable
         spread = new
     else:
-        if not done.all():  # pragma: no cover - cannot happen from the top
+        # From the top the rate only rises, so this needs fewer passes than
+        # ratings: it happens only with a small max_iterations.
+        if not done.all():
             from ..exceptions import ConvergenceError
 
-            raise ConvergenceError("the synthetic rating did not converge")
+            raise ConvergenceError(
+                f"the synthetic rating did not converge in {max_iterations} passes"
+            )
     coverage = np.where(bad, np.nan, coverage_of(spread))
     cost = ra + spread
     interest = np.where(bad, np.nan, da * cost)
-    rating = np.asarray(synthetic_rating(coverage, table=frame), dtype=object)
-    rating = np.where(bad, None, rating)
+    rating = np.array(synthetic_rating(coverage, table=frame), dtype=object)
+    rating[bad] = None
 
     def out(values: np.ndarray, kind: type = float) -> Any:
         arr = values.reshape(shape)
-        if any(is_pandas(x) for x in (e, d, rf)):
-            return wrap_like(arr, e, d, rf)
+        if is_pandas(template):
+            return wrap_like(arr, template)
         if arr.ndim == 0:
             item = arr.item()
             return item if kind is object or item is None else kind(item)
@@ -584,6 +614,12 @@ def synthetic_cost_of_debt(
 # ---------------------------------------------------------------------------
 # Optimal capital structure
 # ---------------------------------------------------------------------------
+
+
+def _check_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a bool; got {value!r}")
+    return bool(value)
 
 
 def _grid(debt_to_capital: Any) -> tuple[np.ndarray, Any]:
@@ -646,10 +682,12 @@ def optimal_capital_structure(
 
     Parameters
     ----------
-    ebit : float or array_like
+    ebit : float, array_like or pandas.Series
         Operating income (with leases treated as debt, if they are); an
         array gives one value per debt ratio, for operating income that
-        falls as the rating drops (indirect bankruptcy costs).
+        falls as the rating drops (indirect bankruptcy costs). A Series is
+        matched by label with a Series ``debt_to_capital`` and by position
+        with a list or array, as in pandas arithmetic.
     firm_value : float
         Current market value of the firm (equity plus debt), held fixed.
     unlevered_beta : float
@@ -660,8 +698,9 @@ def optimal_capital_structure(
         Equity risk premium.
     tax_rate : float
         Marginal tax rate.
-    debt_to_capital : array_like, optional
+    debt_to_capital : array_like or pandas.Series, optional
         Debt ratios to evaluate, in [0, 1); defaults to 0, 10 %, ..., 90 %.
+        They index the result table.
     table : {"small", "large"} or pandas.DataFrame, default "small"
         Coverage-to-rating table (:func:`load_rating_table_2009` for the
         book's Disney example).
@@ -669,9 +708,10 @@ def optimal_capital_structure(
         Share of default risk that is market risk; gives debt a beta of
         :func:`debt_beta_from_spread` (the book's variant uses 0.25).
         ``None``: debt bears no market risk.
-    fcff : float or array_like, optional
+    fcff : float, array_like or pandas.Series, optional
         Current free cash flow to the firm (per debt ratio if operating
-        income varies); adds the ``firm_value`` column.
+        income varies, matched like ``ebit``); adds the ``firm_value``
+        column.
     stable_growth : float, optional
         Perpetual growth of the cash flows; if omitted it is implied by
         ``firm_value``, ``fcff`` and ``current_cost_of_capital``.
@@ -694,7 +734,7 @@ def optimal_capital_structure(
         capital), or (``invalid`` option ``"raise"``) a debt ratio lies
         outside [0, 1) or a cost of capital is not above the growth rate.
     TypeError
-        If a scalar input is an array.
+        If a scalar input is an array or ``adjust_tax_rate`` is not a bool.
 
     See Also
     --------
@@ -739,6 +779,9 @@ def optimal_capital_structure(
     rf = _scalar(riskfree_rate, "riskfree_rate")
     erp = _scalar(equity_risk_premium, "equity_risk_premium")
     t = _scalar(tax_rate, "tax_rate")
+    adjust_tax_rate = _check_bool(adjust_tax_rate, "adjust_tax_rate")
+    # Per-ratio Series are paired with a Series of ratios by label.
+    debt_to_capital, ebit, fcff = align_pandas(debt_to_capital, ebit, fcff)
     grid, mask = _grid(debt_to_capital)
     n = grid.size
     e = _per_period(ebit, n, "ebit")
@@ -877,8 +920,11 @@ def apv_capital_structure(
 
     Parameters
     ----------
-    ebit : float or array_like
-        Operating income (one value per debt ratio allowed).
+    ebit : float, array_like or pandas.Series
+        Operating income (one value per debt ratio allowed). Per-ratio
+        Series (``ebit``, ``ratings``, ``probability_of_default``) are
+        matched by label with a Series ``debt_to_capital`` and by position
+        with a list or array, as in pandas arithmetic.
     firm_value : float
         Current market value of the firm.
     debt : float
@@ -923,7 +969,7 @@ def apv_capital_structure(
         per-ratio input has the wrong length, an option is unknown, or
         (``invalid`` option ``"raise"``) a debt ratio lies outside [0, 1).
     TypeError
-        If a scalar input is an array.
+        If a scalar input is an array or ``adjust_tax_rate`` is not a bool.
 
     See Also
     --------
@@ -969,9 +1015,14 @@ def apv_capital_structure(
     rf = _scalar(riskfree_rate, "riskfree_rate")
     c = _scalar(bankruptcy_cost, "bankruptcy_cost")
     check_option(bankruptcy_cost_base, "bankruptcy_cost_base", ("levered", "unlevered"))
+    adjust_tax_rate = _check_bool(adjust_tax_rate, "adjust_tax_rate")
     if ratings is not None and probability_of_default is not None:
         raise ValueError("give ratings or probability_of_default, not both")
     frame = _resolve_table(table)
+    # Per-ratio Series are paired with a Series of ratios by label.
+    debt_to_capital, ebit, ratings, probability_of_default = align_pandas(
+        debt_to_capital, ebit, ratings, probability_of_default
+    )
     grid, mask = _grid(debt_to_capital)
     n = grid.size
     e = _per_period(ebit, n, "ebit")
@@ -1082,24 +1133,32 @@ def recapitalization(
         Growth rate of the savings (the growth implied by the market value,
         for example).
     shares_outstanding : float, optional
-        Shares before the buyback.
+        Shares before the buyback; must be positive.
     price : float, optional
-        Current price per share; required with ``shares_outstanding``.
+        Current price per share; required with ``shares_outstanding``; must
+        be non-negative.
     debt_increase : float, optional
-        New debt used to buy back shares.
+        New debt used to buy back shares; requires ``shares_outstanding``.
+        It must leave some shares outstanding.
     buyback_price : float, optional
-        Price paid in the buyback; defaults to the new value per share.
+        Price paid in the buyback; defaults to the new value per share;
+        must be positive.
 
     Returns
     -------
     RecapitalizationResult
         Savings, change and new value of the firm, and per-share effects.
+        An invalid share input (under the ``"nan"`` and ``"warn"`` policies)
+        leaves the firm-level fields and gives ``nan`` per share.
 
     Raises
     ------
     ValueError
-        If ``price`` is missing with shares, or (``invalid`` option
-        ``"raise"``) the new cost of capital is not above the growth rate.
+        If ``price`` is missing with shares or ``shares_outstanding`` is
+        missing with a debt increase or a buyback price, or (``invalid``
+        option ``"raise"``) the new cost of capital is not above the growth
+        rate, the share count or the buyback price is not positive, the
+        price is negative or the buyback would retire every share.
     TypeError
         If an input is not a scalar.
 
@@ -1144,24 +1203,45 @@ def recapitalization(
     else:
         change = savings / (k1 - g)
     per_share_change = new_price = shares_after = nan
+    if shares_outstanding is None and (
+        debt_increase is not None or buyback_price is not None
+    ):
+        raise ValueError(
+            "shares_outstanding and price are required with debt_increase or "
+            "buyback_price"
+        )
     if shares_outstanding is not None:
         if price is None:
             raise ValueError("price is required with shares_outstanding")
         n = _scalar(shares_outstanding, "shares_outstanding")
         p = _scalar(price, "price")
-        new_price = p + change / n
-        per_share_change = change / n
-        if debt_increase is not None:
+        bad_shares = combine_masks(
+            domain_check(n <= 0.0, "shares_outstanding must be positive"),
+            domain_check(p < 0.0, "price must be non-negative"),
+        )
+        if bad_shares is None:
+            new_price = p + change / n
+            per_share_change = change / n
+        if bad_shares is None and debt_increase is not None:
             dd = _scalar(debt_increase, "debt_increase")
             pb = (
                 new_price
                 if buyback_price is None
                 else _scalar(buyback_price, "buyback_price")
             )
-            shares_after = n - dd / pb
-            per_share = (p * n + change - dd) / shares_after
-            per_share_change = per_share - p
-            new_price = per_share
+            per_share_change = new_price = nan
+            if domain_check(pb <= 0.0, "buyback_price must be positive") is None:
+                left = n - dd / pb
+                if (
+                    domain_check(
+                        left <= 0.0,
+                        "debt_increase must leave shares outstanding after the buyback",
+                    )
+                    is None
+                ):
+                    shares_after = left
+                    new_price = (p * n + change - dd) / shares_after
+                    per_share_change = new_price - p
     return RecapitalizationResult(
         annual_savings=savings,
         firm_value_change=change,

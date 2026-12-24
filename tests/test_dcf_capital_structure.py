@@ -26,7 +26,7 @@ from investval.dcf import (
     recapitalization,
     synthetic_cost_of_debt,
 )
-from investval.exceptions import InvalidInputWarning
+from investval.exceptions import ConvergenceError, InvalidInputWarning
 
 PCT = 5e-5
 # Values printed with a trailing 5 (6187.5, 2.945 %) are rounded up in the
@@ -678,3 +678,135 @@ class TestRecapitalization:
         with iv.config_context(invalid="nan"):
             res = recapitalization(1000.0, 0.10, 0.02, 0.03)
         assert np.isnan(res.new_firm_value)
+
+
+class TestReviewRegressions:
+    """Defects found by an independent review of the area (R6)."""
+
+    def test_interest_tax_rate_missing_interest(self):
+        # A missing interest expense is missing, not the full tax rate.
+        assert np.isnan(interest_tax_rate(6829.0, np.nan, 0.38))
+        out = interest_tax_rate(
+            pd.Series([100.0, 200.0], index=["a", "b"]),
+            pd.Series([150.0, 50.0], index=["b", "c"]),
+            0.4,
+        )
+        assert list(out.index) == ["a", "b", "c"]
+        assert np.isnan(out["a"]) and np.isnan(out["c"])
+        assert out["b"] == pytest.approx(0.4)
+
+    def test_interest_tax_rate_series_against_frame(self):
+        # A Series next to a DataFrame labels its columns, as in pandas
+        # arithmetic; it was paired with them by position.
+        ebit = pd.DataFrame({"x": [100.0, 200.0], "y": [10.0, 20.0]})
+        interest = pd.Series([150.0, 5.0], index=["y", "x"])
+        out = interest_tax_rate(ebit, interest, 0.4)
+        assert isinstance(out, pd.DataFrame)
+        assert_allclose(out["x"], [0.4, 0.4])
+        assert_allclose(out["y"], [0.4 * 10.0 / 150.0, 0.4 * 20.0 / 150.0])
+
+    def test_synthetic_cost_of_debt_series_against_frame(self):
+        t = load_rating_table_2009()
+        ebit = pd.DataFrame({"x": [6829.0, 6829.0], "y": [1000.0, 1000.0]})
+        debt = pd.Series([0.0, 18_562.5], index=["y", "x"])
+        res = synthetic_cost_of_debt(ebit, debt, 0.035, table=t)
+        assert list(res.rating["x"]) == ["AA", "AA"]
+        assert list(res.rating["y"]) == ["AAA", "AAA"]
+        assert np.isinf(res.interest_coverage["y"]).all()
+
+    def test_synthetic_cost_of_debt_convergence_error_documented(self):
+        # One pass is not enough when the first guess (the top rating) is
+        # wrong; the error is documented.
+        assert "ConvergenceError" in synthetic_cost_of_debt.__doc__
+        with pytest.raises(ConvergenceError):
+            synthetic_cost_of_debt(
+                6829.0,
+                18_562.5,
+                0.035,
+                table=load_rating_table_2009(),
+                max_iterations=1,
+            )
+
+    def test_flags_must_be_bool(self):
+        with pytest.raises(TypeError, match="adjust_tax_rate"):
+            _disney(adjust_tax_rate="no")
+        with pytest.raises(TypeError, match="adjust_tax_rate"):
+            apv_capital_structure(
+                6829.0, 61_875.0, 16_682.0, 0.38, 0.035, bankruptcy_cost=0.25,
+                adjust_tax_rate=1,
+            )  # fmt: skip
+
+    def test_series_grid_and_ebit_aligned_on_labels(self):
+        # Two Series are matched by label; the EBIT of each debt ratio stays
+        # with that ratio.
+        grid = pd.Series([0.1, 0.5], index=["low", "high"])
+        ebit = pd.Series([6829.0, 3000.0], index=["high", "low"])
+        d = DISNEY
+        res = optimal_capital_structure(
+            ebit,
+            d["firm_value"],
+            d["unlevered_beta"],
+            d["riskfree_rate"],
+            d["equity_risk_premium"],
+            d["tax_rate"],
+            debt_to_capital=grid,
+            table=load_rating_table_2009(),
+        )
+        expected = optimal_capital_structure(
+            [3000.0, 6829.0],
+            d["firm_value"],
+            d["unlevered_beta"],
+            d["riskfree_rate"],
+            d["equity_risk_premium"],
+            d["tax_rate"],
+            debt_to_capital=[0.1, 0.5],
+            table=load_rating_table_2009(),
+        )
+        pd.testing.assert_frame_equal(
+            res.table.sort_index(), expected.table.sort_index(), check_exact=False
+        )
+        apv_res = apv_capital_structure(
+            ebit, 61_875.0, 16_682.0, 0.38, 0.035, bankruptcy_cost=0.25,
+            debt_to_capital=grid, current_probability_of_default=0.0066,
+            table=load_rating_table_2009(),
+        )  # fmt: skip
+        apv_expected = apv_capital_structure(
+            [3000.0, 6829.0], 61_875.0, 16_682.0, 0.38, 0.035, bankruptcy_cost=0.25,
+            debt_to_capital=[0.1, 0.5], current_probability_of_default=0.0066,
+            table=load_rating_table_2009(),
+        )  # fmt: skip
+        pd.testing.assert_frame_equal(
+            apv_res.table.sort_index(), apv_expected.table.sort_index()
+        )
+
+    def test_recapitalization_share_counts(self):
+        # Zero shares, a zero buyback price or a buyback of every share raised
+        # ZeroDivisionError; buying back more than all the shares gave a
+        # negative share count.
+        base = (100.0, 0.10, 0.09, 0.02)
+        with pytest.raises(ValueError, match="shares_outstanding"):
+            recapitalization(*base, shares_outstanding=0.0, price=10.0)
+        with pytest.raises(ValueError, match="buyback_price"):
+            recapitalization(
+                *base, shares_outstanding=10.0, price=10.0, debt_increase=10.0,
+                buyback_price=0.0,
+            )  # fmt: skip
+        for amount in (100.0, 200.0):
+            with pytest.raises(ValueError, match="debt_increase"):
+                recapitalization(
+                    *base, shares_outstanding=10.0, price=10.0, debt_increase=amount,
+                    buyback_price=10.0,
+                )  # fmt: skip
+        with iv.config_context(invalid="nan"):
+            res = recapitalization(
+                *base, shares_outstanding=10.0, price=10.0, debt_increase=200.0,
+                buyback_price=10.0,
+            )  # fmt: skip
+        assert np.isnan(res.shares_after_buyback)
+        assert np.isnan(res.new_value_per_share)
+        assert res.firm_value_change == pytest.approx(100.0 * 0.01 / 0.07)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            res = recapitalization(*base, shares_outstanding=-1.0, price=10.0)
+        assert np.isnan(res.new_value_per_share)
+        with pytest.raises(ValueError, match="shares_outstanding"):
+            recapitalization(*base, debt_increase=10.0)

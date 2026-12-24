@@ -73,6 +73,7 @@ from .._validation import (
     combine_masks,
     domain_check,
     finalize,
+    is_pandas,
     prepare,
 )
 from ..exceptions import ConvergenceError
@@ -660,8 +661,9 @@ def closed_end_fund_premium(
         )
     excess = (f - k) * v
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        # Share of the perpetuity earned in n years: the annuity factor times k.
-        horizon = 1.0 if n is None else 1.0 - (1.0 + k) ** -n
+        # Share of the perpetuity earned in n years, the annuity factor times
+        # k: 1 - (1 + k)**-n, computed without losing digits near k = 0.
+        horizon = 1.0 if n is None else -np.expm1(-n * np.log1p(k))
         result = excess * horizon / k
     return finalize(apply_mask(result, mask))
 
@@ -1044,7 +1046,7 @@ def value_per_share_fully_diluted(
     equity_value : float, array_like or pandas object
         Value of equity, before subtracting anything for the options.
     shares_outstanding : float, array_like or pandas object
-        Shares outstanding.
+        Shares outstanding; positive.
     n_options : float, array_like or pandas object
         Options (and warrants) outstanding; non-negative.
 
@@ -1056,8 +1058,8 @@ def value_per_share_fully_diluted(
     Raises
     ------
     ValueError
-        If ``shares_outstanding + n_options`` is not positive or
-        ``n_options`` is negative and the ``invalid`` option is ``"raise"``.
+        If ``shares_outstanding`` is not positive or ``n_options`` is
+        negative and the ``invalid`` option is ``"raise"``.
 
     See Also
     --------
@@ -1086,7 +1088,7 @@ def value_per_share_fully_diluted(
         names=("equity_value", "shares_outstanding", "n_options"),
     )
     mask = combine_masks(
-        domain_check(n + m <= 0.0, "shares_outstanding + n_options must be positive"),
+        domain_check(n <= 0.0, "shares_outstanding must be positive"),
         domain_check(m < 0.0, "n_options must be non-negative"),
     )
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -1119,7 +1121,7 @@ def value_per_share_treasury_stock(
     equity_value : float, array_like or pandas object
         Value of equity, before subtracting anything for the options.
     shares_outstanding : float, array_like or pandas object
-        Shares outstanding.
+        Shares outstanding; positive.
     n_options : float, array_like or pandas object
         Options counted (typically those in the money); non-negative.
     strike : float, array_like or pandas object
@@ -1133,9 +1135,8 @@ def value_per_share_treasury_stock(
     Raises
     ------
     ValueError
-        If ``shares_outstanding + n_options`` is not positive, or
-        ``n_options`` or ``strike`` is negative, and the ``invalid`` option
-        is ``"raise"``.
+        If ``shares_outstanding`` is not positive, or ``n_options`` or
+        ``strike`` is negative, and the ``invalid`` option is ``"raise"``.
 
     See Also
     --------
@@ -1165,7 +1166,7 @@ def value_per_share_treasury_stock(
         names=("equity_value", "shares_outstanding", "n_options", "strike"),
     )
     mask = combine_masks(
-        domain_check(n + m <= 0.0, "shares_outstanding + n_options must be positive"),
+        domain_check(n <= 0.0, "shares_outstanding must be positive"),
         domain_check(m < 0.0, "n_options must be non-negative"),
         domain_check(k < 0.0, "strike must be non-negative"),
     )
@@ -1511,7 +1512,8 @@ def value_per_share_option_value(
         domain_check(e <= 0.0, "equity_value must be positive"),
         domain_check(n <= 0.0, "shares_outstanding must be positive"),
         domain_check(m < 0.0, "n_options must be non-negative"),
-        domain_check(not 0.0 <= tax <= 1.0, "tax_rate must be between 0 and 1"),
+        # Written so that a missing (nan) rate is not flagged.
+        domain_check(tax < 0.0 or tax > 1.0, "tax_rate must be between 0 and 1"),
         domain_check(s is not None and s < 0.0, "price must be non-negative"),
     )
     if mask is not None:
@@ -1604,9 +1606,11 @@ def voting_share_values(
     r"""Split the value of equity between voting and non-voting shares.
 
     When share classes carry different voting rights, the shares with more
-    votes are worth more, but the total value of equity does not change.
-    The book offers two ways of setting the difference (give the inputs of
-    exactly one):
+    votes are worth more. The book offers two ways of setting the
+    difference (give the inputs of exactly one); with a fixed premium the
+    shares add up to the value of equity, with the value of control they
+    add up to the expected value of equity, the status quo value plus
+    ``value_of_control``:
 
     * a **fixed premium** for voting shares, for example from empirical
       studies (Lease, McConnell and Mikkelson, 1983, found an average
@@ -1763,8 +1767,11 @@ def voting_share_values(
             premium = voting - nonvoting
         else:
             premium = pi * (optimal - e) / nv
-            # Broadcast to the kind of the premium so all fields share labels.
-            nonvoting = e / (nv + nn) + 0.0 * premium
+            # Broadcast to the kind of the premium so all fields share labels,
+            # without passing a missing premium on to the non-voting value.
+            zero = premium * 0.0
+            zero = zero.fillna(0.0) if is_pandas(zero) else np.zeros(np.shape(zero))
+            nonvoting = e / (nv + nn) + zero
             voting = nonvoting + premium
         value_of_control = premium * nv
         voting_premium = voting / nonvoting - 1.0

@@ -1052,3 +1052,77 @@ class TestVotingShares:
         assert_allclose(grid.control_premium[0], 0.0)
         scalar = voting_share_values(500.0, 25.0, 25.0, voting_premium=0.10)
         assert type(scalar.voting_value) is float
+
+
+class TestReviewRegressions:
+    """Defects found by an independent review of the area (R6)."""
+
+    def test_option_value_missing_tax_rate_propagates(self):
+        # nan is a missing input; the check `not 0 <= tax <= 1` flagged it.
+        res = value_per_share_option_value(*CISCO, price=16.26, tax_rate=np.nan)
+        assert np.isnan(res.value_per_share)
+        assert np.isnan(res.options_value)
+
+    def test_closed_end_fund_near_zero_return(self):
+        # The annuity factor tends to n as the rate tends to zero; 1 - (1 +
+        # k)**-n lost every digit (0.0 instead of 4000 for k = 1e-300).
+        out = closed_end_fund_premium(0.10, 1e-300, 4000.0, n_years=10)
+        assert out == pytest.approx(0.10 * 4000.0 * 10)
+        k = 1e-9
+        expected = (0.10 - k) * 4000.0 * annuity_present_value(1.0, k, 10)
+        assert closed_end_fund_premium(0.10, k, 4000.0, n_years=10) == pytest.approx(
+            expected, rel=1e-12
+        )
+        series = closed_end_fund_premium(
+            0.10, pd.Series([0.12, 1e-12], index=["x", "y"]), 4000.0, n_years=10
+        )
+        assert list(series.index) == ["x", "y"]
+        assert series["y"] == pytest.approx(4000.0 * 0.10 * 10, rel=1e-9)
+
+    def test_value_of_control_missing_inputs_keep_nonvoting_value(self):
+        # The non-voting value does not depend on the probability or the
+        # optimal value; a missing one blanked it.
+        res = voting_share_values(
+            [5484.0, 5484.0],
+            9.616,
+            6.748,
+            optimal_value=5726.0,
+            probability_of_change=[0.3, np.nan],
+        )
+        assert_allclose(res.nonvoting_value, 5484.0 / (9.616 + 6.748))
+        assert np.isnan(res.voting_value[1])
+        assert np.isnan(res.control_premium[1])
+        series = voting_share_values(
+            5484.0,
+            9.616,
+            6.748,
+            optimal_value=pd.Series([5726.0, np.nan], index=["a", "b"]),
+            probability_of_change=0.3,
+        )
+        assert list(series.nonvoting_value.index) == ["a", "b"]
+        assert series.nonvoting_value["b"] == pytest.approx(5484.0 / (9.616 + 6.748))
+        assert np.isnan(series.voting_value["b"])
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda: value_per_share_fully_diluted(113331.0, -100.0, 732.0),
+            lambda: value_per_share_fully_diluted(113331.0, 0.0, 732.0),
+            lambda: value_per_share_treasury_stock(113331.0, -100.0, 208.0, 15.07),
+            lambda: value_per_share_treasury_stock(113331.0, 0.0, 208.0, 15.07),
+        ],
+    )
+    def test_share_count_must_be_positive(self, call):
+        # A negative or zero share count was accepted while shares + options
+        # stayed positive (-100 shares gave $179.32 a share).
+        _check_policies(call, "shares_outstanding")
+
+    def test_value_of_control_total(self):
+        # With the value of control the shares add up to the expected value
+        # of equity, status quo plus the expected value of the change.
+        res = voting_share_values(
+            5484.0, 9.616, 6.748, optimal_value=5726.0, probability_of_change=0.30
+        )
+        total = res.voting_value * 9.616 + res.nonvoting_value * 6.748
+        assert total == pytest.approx(5484.0 + 0.30 * (5726.0 - 5484.0))
+        assert "add up to the expected value" in voting_share_values.__doc__

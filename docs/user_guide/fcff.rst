@@ -167,6 +167,16 @@ high-growth reinvestment, and the stable tax rate. Setting the stable
 return on capital equal to the stable cost of capital, as the book often
 does, assumes that growth stops creating value.
 
+Mind the book's timing, which the functions follow: year 1's income is the
+base year's grown at the first growth rate, and each year reinvests what
+its own growth needs. With every return on capital equal to the cost of
+capital, the value is next year's after-tax operating income divided by
+the cost of capital, so growth after the first year adds nothing; a growth
+rate that changes leaves a small residue, because the last high-growth
+year reinvests for the old rate while income grows at the new one (Notes of
+:func:`investval.dcf.fcff_n_stage`). Per-year inputs given as Series are
+matched by year label, not by position.
+
 Two stages: Target, with leases as debt
 ---------------------------------------
 

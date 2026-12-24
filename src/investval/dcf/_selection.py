@@ -368,6 +368,19 @@ _STRONG_GOVERNANCE_REASON = (
 )
 
 
+def _flag(value: Any, name: str, *, optional: bool = False) -> bool | None:
+    """Return a yes/no answer as a bool (or None if ``optional``) or raise.
+
+    ``check_option`` would accept 1 and 0, since ``1 == True``.
+    """
+    if value is None and optional:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    allowed = (True, False, None) if optional else (True, False)
+    raise ValueError(f"{name} must be one of {allowed!r}; got {value!r}")
+
+
 def _real(value: Any, name: str) -> float:
     """Return ``value`` as a finite Python float or raise."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
@@ -694,13 +707,11 @@ default "corrects"
     'investval.options.option_to_delay'
     """
     answers = {
-        "separable_assets": bool(
-            check_option(separable_assets, "separable_assets", (True, False))
-        ),
+        "separable_assets": _flag(separable_assets, "separable_assets"),
         "cash_flows": check_option(
             cash_flows, "cash_flows", tuple(_FACTORS["cash_flows"])
         ),
-        "unique": bool(check_option(unique, "unique", (True, False))),
+        "unique": _flag(unique, "unique"),
         "horizon": check_option(horizon, "horizon", tuple(_FACTORS["horizon"])),
         "purpose": check_option(purpose, "purpose", tuple(_FACTORS["purpose"])),
         "market_view": check_option(
@@ -924,23 +935,19 @@ def choose_dcf_model(
     margin = _real(moderate_growth_margin, "moderate_growth_margin")
     if margin < 0.0:
         raise ValueError(f"moderate_growth_margin must be non-negative; got {margin}")
-    for name, value in (
-        ("cash_flows_estimable", cash_flows_estimable),
-        ("dividends_only", dividends_only),
-        ("stable_leverage", stable_leverage),
-        ("dollar_debt", dollar_debt),
-        ("earnings_positive_normal", earnings_positive_normal),
-    ):
-        check_option(value, name, (True, False))
-    for name, answer in (
-        ("temporary", temporary),
-        ("survival_likely", survival_likely),
-        ("high_debt", high_debt),
-        ("time_limited_advantage", time_limited_advantage),
-    ):
-        check_option(answer, name, (True, False, None))
-    if time_limited_advantage is not None:
-        time_limited_advantage = bool(time_limited_advantage)
+    cash_flows_estimable = bool(_flag(cash_flows_estimable, "cash_flows_estimable"))
+    dividends_only = bool(_flag(dividends_only, "dividends_only"))
+    stable_leverage = bool(_flag(stable_leverage, "stable_leverage"))
+    dollar_debt = bool(_flag(dollar_debt, "dollar_debt"))
+    earnings_positive_normal = bool(
+        _flag(earnings_positive_normal, "earnings_positive_normal")
+    )
+    temporary = _flag(temporary, "temporary", optional=True)
+    survival_likely = _flag(survival_likely, "survival_likely", optional=True)
+    high_debt = _flag(high_debt, "high_debt", optional=True)
+    time_limited_advantage = _flag(
+        time_limited_advantage, "time_limited_advantage", optional=True
+    )
 
     reasons = []
 
@@ -1224,7 +1231,7 @@ def choose_multiple(
     """
     if sector is not None:
         check_option(sector, "sector", tuple(SECTOR_MULTIPLES.index))
-    check_option(leverage_similar, "leverage_similar", (True, False))
+    leverage_similar = bool(_flag(leverage_similar, "leverage_similar"))
     check_option(comparables_scope, "comparables_scope", ("sector", "market"))
     if sector is None and r_squared is None:
         raise ValueError(
@@ -1377,7 +1384,7 @@ def choose_management_case(
     'optimal'
     """
     check_option(investor, "investor", tuple(_MANAGEMENT_REASONS))
-    check_option(strong_governance, "strong_governance", (True, False))
+    strong_governance = bool(_flag(strong_governance, "strong_governance"))
     case, reason = _MANAGEMENT_REASONS[investor]
     if investor == "small_investor" and strong_governance:
         case, reason = "optimal", _STRONG_GOVERNANCE_REASON

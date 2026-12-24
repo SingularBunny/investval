@@ -42,6 +42,7 @@ import pandas as pd
 from .._results import Result
 from .._typing import FloatLike
 from .._validation import (
+    align_pandas,
     apply_mask,
     as_1d,
     check_option,
@@ -168,7 +169,7 @@ def rating_default_probability(
 
     Parameters
     ----------
-    rating : str, array_like of str or pandas.Series
+    rating : str, array_like of str, pandas.Series or pandas.DataFrame
         Rating class such as ``"A"``, ``"BB+"`` or ``"CCC"``; ``None`` or
         ``NaN`` give a missing probability.
     table : mapping or pandas.Series, optional
@@ -179,8 +180,9 @@ def rating_default_probability(
 
     Returns
     -------
-    float, ndarray or pandas.Series
-        Probability of default, as a decimal.
+    float, ndarray or pandas object
+        Probability of default, as a decimal, with the labels of a pandas
+        input.
 
     Raises
     ------
@@ -227,6 +229,13 @@ def rating_default_probability(
             index=rating.index,
             name="probability_of_default",
             dtype=np.float64,
+        )
+    if isinstance(rating, pd.DataFrame):
+        values = [[one(r) for r in row] for row in rating.to_numpy(dtype=object)]
+        return pd.DataFrame(
+            np.array(values, dtype=np.float64).reshape(rating.shape),
+            index=rating.index,
+            columns=rating.columns,
         )
     arr = np.asarray(rating, dtype=object)
     out = np.array([one(r) for r in arr.ravel()], dtype=np.float64).reshape(arr.shape)
@@ -407,10 +416,10 @@ def debt_tax_benefits(
     debt : float, array_like or pandas.Series
         Debt outstanding during each year (at its start, the base for that
         year's interest). A scalar is a permanent debt. A Series index
-        labels the schedule.
-    cost_of_debt : float or array_like
+        labels the schedule. An empty schedule has no tax benefits.
+    cost_of_debt : float, array_like or pandas.Series
         Pre-tax interest rate on the debt, per year.
-    tax_rate : float or array_like
+    tax_rate : float, array_like or pandas.Series
         Marginal tax rate, per year (zero in years with operating losses).
     discount_rate : float, optional
         Rate at which to discount the benefits; defaults to the (last
@@ -437,6 +446,13 @@ def debt_tax_benefits(
     TypeError
         If ``perpetual`` is not a bool.
 
+    Notes
+    -----
+    Per-year inputs given as Series are matched by label, as pandas
+    arithmetic does (an outer join): a year missing from one of them gives
+    a missing (``nan``) benefit for that year. Lists and arrays are matched
+    by position.
+
     See Also
     --------
     apv : Adds the tax benefits to the unlevered value.
@@ -462,6 +478,8 @@ def debt_tax_benefits(
     """
     if not isinstance(perpetual, (bool, np.bool_)):
         raise TypeError(f"perpetual must be a bool; got {perpetual!r}")
+    # Per-year Series are paired by label, never by position.
+    debt, cost_of_debt, tax_rate = align_pandas(debt, cost_of_debt, tax_rate)
     permanent = np.ndim(debt) == 0 and not isinstance(debt, pd.Series)
     if permanent:
         d = np.array([_scalar(debt, "debt")])
@@ -471,15 +489,27 @@ def debt_tax_benefits(
     n = d.size
     kd = _per_period(cost_of_debt, n, "cost_of_debt")
     t = _per_period(tax_rate, n, "tax_rate")
+    if n == 0:
+        # No years of debt: nothing to deduct, now or later.
+        return DCFResult(
+            value=0.0,
+            pv_cash_flows=0.0,
+            terminal_value=0.0,
+            pv_terminal_value=0.0,
+            projection=_empty_schedule()
+            if index is None
+            else _empty_schedule().set_axis(index),
+        )
     benefit = t * kd * d
-    r = (
-        float(kd[-1])
-        if discount_rate is None
-        else _scalar(discount_rate, "discount_rate")
-    )
+    if discount_rate is None:
+        r = float(kd[-1])
+        message = "discount_rate (by default the cost of debt) must be positive"
+    else:
+        r = _scalar(discount_rate, "discount_rate")
+        message = "discount_rate must be positive"
     terminal = 0.0
-    if perpetual and n:
-        if domain_check(r <= 0.0, "discount_rate must be positive") is not None:
+    if perpetual:
+        if domain_check(r <= 0.0, message) is not None:
             terminal = float("nan")
         else:
             terminal = float(benefit[-1]) / r
@@ -549,12 +579,15 @@ def apv(
     tax_rate : float or array_like
         Marginal tax rate (per year for a schedule).
     cost_of_debt : float or array_like, optional
-        Pre-tax cost of debt; required for a schedule, ignored for a
-        permanent debt unless ``discount_rate`` differs from it.
+        Pre-tax cost of debt; required for a schedule and with
+        ``discount_rate``. For a permanent debt discounted at its own cost
+        the benefits are :math:`t D` whatever the rate, so it may be
+        omitted.
     discount_rate : float, optional
         Rate for discounting the tax benefits; defaults to the cost of debt.
     perpetual : bool, default True
-        For a schedule, keep the last year's debt forever.
+        For a schedule, keep the last year's debt forever. A permanent
+        (scalar) debt is kept forever regardless.
     probability_of_default : float, default 0.0
         Probability of bankruptcy at this level of debt.
     bankruptcy_cost : float, default 0.0
@@ -570,11 +603,12 @@ def apv(
     Raises
     ------
     ValueError
-        If a schedule lacks ``cost_of_debt``, the base option is unknown,
-        or (``invalid`` option ``"raise"``) the probability or the cost share
-        lies outside [0, 1].
+        If a schedule or ``discount_rate`` lacks ``cost_of_debt``, the base
+        option is unknown, or (``invalid`` option ``"raise"``) the
+        probability or the cost share lies outside [0, 1].
     TypeError
-        If ``unlevered_firm_value`` is not a scalar.
+        If ``unlevered_firm_value`` is not a scalar or ``perpetual`` is not
+        a bool.
 
     See Also
     --------
@@ -618,9 +652,15 @@ def apv(
     """
     vu = _scalar(unlevered_firm_value, "unlevered_firm_value")
     check_option(bankruptcy_cost_base, "bankruptcy_cost_base", ("levered", "unlevered"))
+    if not isinstance(perpetual, (bool, np.bool_)):
+        raise TypeError(f"perpetual must be a bool; got {perpetual!r}")
     permanent = np.ndim(debt) == 0 and not isinstance(debt, pd.Series)
     if not permanent and cost_of_debt is None:
         raise ValueError("cost_of_debt is required for a debt schedule")
+    if discount_rate is not None and cost_of_debt is None:
+        raise ValueError(
+            "cost_of_debt is required to discount the tax benefits at discount_rate"
+        )
     if permanent and cost_of_debt is None:
         d = _scalar(debt, "debt")
         t = _scalar(tax_rate, "tax_rate")
@@ -632,7 +672,8 @@ def apv(
             cost_of_debt,
             tax_rate,
             discount_rate=discount_rate,
-            perpetual=perpetual,
+            # A permanent debt is kept forever; ``perpetual`` is for schedules.
+            perpetual=True if permanent else perpetual,
         )
         pv_tb = tb.value
         schedule = tb.projection

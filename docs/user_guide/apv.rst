@@ -72,8 +72,8 @@ The benefits of the $500 million kept after year 10 are a perpetuity,
 :math:`12.25 / 0.07 = 175` at year 10, worth $88.96 million today. Use the
 marginal tax rate (zero in years with operating losses). Some variants
 discount the benefits at the unlevered cost of equity or the cost of
-capital (``discount_rate=``), which brings the result closer to the cost of
-capital approach.
+capital (``discount_rate=``, which needs ``cost_of_debt`` to compute the
+interest), which brings the result closer to the cost of capital approach.
 
 Step 3: the expected cost of bankruptcy
 =======================================

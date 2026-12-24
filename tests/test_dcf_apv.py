@@ -312,3 +312,64 @@ class TestApv:
         ke = capm_cost_of_equity(rf, lever_beta(beta_u, debt / equity, tax), erp)
         kc = wacc(ke, rf, tax, debt / res.value)
         assert fcff_stable(fcff, kc, 0.0) == pytest.approx(res.value, rel=1e-9)
+
+
+class TestReviewRegressions:
+    """Defects found by an independent review of the area (R6)."""
+
+    def test_schedule_series_aligned_on_labels(self):
+        # A Series of rates is matched to the debt schedule by year, not by
+        # position.
+        debt = pd.Series([1000.0, 900.0, 800.0], index=[2011, 2012, 2013])
+        rates = pd.Series([0.07, 0.06, 0.05], index=[2013, 2012, 2011])
+        res = debt_tax_benefits(debt, rates, 0.35, perpetual=False)
+        assert_allclose(res.projection["interest_expense"], [50.0, 54.0, 56.0])
+        aligned = debt_tax_benefits(debt, rates.sort_index(), 0.35, perpetual=False)
+        assert res.value == pytest.approx(aligned.value)
+        # A year missing from the rates gives a missing benefit, as in pandas.
+        partial = pd.Series([0.05, 0.06], index=[2011, 2012])
+        res = debt_tax_benefits(debt, partial, 0.35, perpetual=False)
+        assert list(res.projection.index) == [2011, 2012, 2013]
+        assert np.isnan(res.projection["tax_benefit"].iloc[-1])
+        assert np.isnan(res.value)
+
+    def test_empty_schedule_is_worth_nothing(self):
+        # No years of debt: no tax benefits (it raised a bare IndexError).
+        res = debt_tax_benefits([], 0.07, 0.35)
+        assert res.value == 0.0
+        assert res.terminal_value == 0.0
+        assert res.projection.empty
+        assert apv(1000.0, np.array([]), 0.35, cost_of_debt=0.07).value == 1000.0
+
+    def test_default_discount_rate_message(self):
+        # The discount rate defaults to the cost of debt; say so in the error.
+        with pytest.raises(ValueError, match="cost of debt"):
+            debt_tax_benefits(100.0, 0.0, 0.3)
+
+    def test_discount_rate_needs_cost_of_debt(self):
+        # A permanent debt discounted at another rate needs the interest rate;
+        # the discount rate was silently ignored (t D).
+        with pytest.raises(ValueError, match="cost_of_debt"):
+            apv(1000.0, 300.0, 0.4, discount_rate=0.10)
+        res = apv(1000.0, 300.0, 0.4, cost_of_debt=0.07, discount_rate=0.10)
+        assert res.pv_tax_benefits == pytest.approx(0.4 * 0.07 * 300.0 / 0.10)
+
+    def test_permanent_debt_ignores_perpetual(self):
+        # ``perpetual`` applies to a schedule; a permanent debt is permanent
+        # with or without a cost of debt (it zeroed the benefits with one).
+        plain = apv(1000.0, 300.0, 0.4, perpetual=False)
+        with_rate = apv(1000.0, 300.0, 0.4, cost_of_debt=0.07, perpetual=False)
+        assert plain.value == pytest.approx(1120.0)
+        assert with_rate.value == pytest.approx(1120.0)
+        with pytest.raises(TypeError, match="perpetual"):
+            apv(1000.0, 300.0, 0.4, perpetual="no")
+
+    def test_rating_dataframe_keeps_labels(self):
+        ratings = pd.DataFrame({"x": ["A", "BB"], "y": ["D", None]}, index=["p", "q"])
+        out = rating_default_probability(ratings)
+        assert isinstance(out, pd.DataFrame)
+        assert list(out.index) == ["p", "q"]
+        assert list(out.columns) == ["x", "y"]
+        assert out.loc["q", "x"] == pytest.approx(0.1663)
+        assert np.isnan(out.loc["q", "y"])
+        assert out.dtypes.eq(np.float64).all()

@@ -44,6 +44,7 @@ def _telesp():
     """Inputs of the Telesp valuation computed from the printed numbers."""
     ebit, tax, capex, dep, dwc = 3544.0, 0.30, 1659.0, 1914.0, 1119.0
     after_tax = ebit * (1.0 - tax)
+    # 864 / 2480.8 = 34.83 %; p. 539 prints 34.82 % (truncated).
     reinvestment_rate = (capex - dep + dwc) / after_tax
     # The text prints the 2009 cash as 12 277; ROC = 15.68 % needs 2277
     # (10 057 + 8042 - 2277 = 15 822): a misprint.
@@ -859,3 +860,109 @@ class TestFixedPoint:
     def test_scalar_only(self):
         with pytest.raises(TypeError, match="next_fcff"):
             fcff_stable_fixed_point([10.0, 20.0], 0.12, 0.06, 0.3, 100.0, 0.02)
+
+
+class TestReviewRegressions:
+    """Defects found by an independent review of the area (R6)."""
+
+    def test_n_stage_series_aligned_on_labels(self):
+        # Per-year Series are matched by year, not by position.
+        growth = pd.Series([0.10, 0.08], index=[2011, 2012])
+        tax = pd.Series([0.30, 0.25], index=[2012, 2011])
+        rr = pd.Series([0.5, 0.4], index=[2012, 2011])
+        kc = pd.Series([0.10, 0.09], index=[2012, 2011])
+        res = fcff_n_stage(
+            100.0, tax, growth, rr, kc, 0.03, stable_reinvestment_rate=0.2
+        )
+        expected = fcff_n_stage(
+            100.0,
+            [0.25, 0.30],
+            [0.10, 0.08],
+            [0.4, 0.5],
+            [0.09, 0.10],
+            0.03,
+            stable_reinvestment_rate=0.2,
+        )
+        assert list(res.projection.index) == [2011, 2012]
+        assert_allclose(res.projection["tax_rate"], [0.25, 0.30])
+        assert_allclose(res.projection["discount_rate"], [0.09, 0.10])
+        assert res.value == pytest.approx(expected.value)
+        # A year missing from one Series gives missing values, as in pandas.
+        partial = pd.Series([0.25, 0.30], index=[2012, 2013])
+        res = fcff_n_stage(
+            100.0, partial, growth, 0.4, 0.09, 0.03, stable_reinvestment_rate=0.2
+        )
+        assert list(res.projection.index) == [2011, 2012, 2013]
+        assert np.isnan(res.value)
+
+    def test_fixed_point_missing_input_propagates(self):
+        # nan is a missing input: it propagates without an error or warning.
+        for args in (
+            (np.nan, 0.134, 0.095, 0.30, 5519.0, 0.0546),
+            (1705.0, np.nan, 0.095, 0.30, 5519.0, 0.0546),
+            (1705.0, 0.134, 0.095, np.nan, 5519.0, 0.0546),
+            (1705.0, 0.134, 0.095, 0.30, 5519.0, np.nan),
+        ):
+            res = fcff_stable_fixed_point(*args, cash=1557.0)
+            assert np.isnan(res.equity_value)
+            assert np.isnan(res.cost_of_capital)
+        res = fcff_stable_fixed_point(
+            1705.0, 0.134, 0.095, 0.30, 5519.0, 0.0546, cash=np.nan
+        )
+        assert np.isnan(res.equity_value)
+
+    def test_fixed_point_scale_invariant(self):
+        # Money amounts scale the solution; huge inputs overflowed the
+        # quadratic and raised "no positive equity value".
+        base = fcff_stable_fixed_point(
+            1705.0, 0.134, 0.095, 0.30, 5519.0, 0.0546, cash=1557.0
+        )
+        scale = 1e300 / 5519.0
+        big = fcff_stable_fixed_point(
+            1705.0 * scale,
+            0.134,
+            0.095,
+            0.30,
+            5519.0 * scale,
+            0.0546,
+            cash=1557.0 * scale,
+        )
+        assert big.equity_value == pytest.approx(base.equity_value * scale, rel=1e-12)
+        assert big.debt_to_capital == pytest.approx(base.debt_to_capital, rel=1e-12)
+
+    def test_fixed_point_rejects_spurious_root(self):
+        # With no cash flow the quadratic has a spurious root where the cost of
+        # capital equals the growth rate; it was returned with equity -100.
+        with pytest.raises(ValueError, match="equity"):
+            fcff_stable_fixed_point(0.0, 0.10, 0.01, 0.0, 100.0, 0.03)
+        # With enough cash the meaningful root remains: equity = cash - debt.
+        res = fcff_stable_fixed_point(0.0, 0.10, 0.01, 0.0, 100.0, 0.03, cash=200.0)
+        assert res.equity_value == pytest.approx(100.0)
+        assert res.operating_asset_value == pytest.approx(0.0, abs=1e-9)
+        assert res.cost_of_capital > 0.03
+
+    @given(
+        st.floats(min_value=10.0, max_value=1e4),
+        st.floats(min_value=0.0, max_value=0.5),
+        st.floats(min_value=0.0, max_value=0.15),
+        st.floats(min_value=0.0, max_value=0.05),
+        st.integers(min_value=0, max_value=15),
+        st.floats(min_value=0.06, max_value=0.14),
+    )
+    def test_roc_equal_cost_of_capital(self, ebit, tax, high, stable, n, kc):
+        # Book convention (ch. 15): the reinvestment of each year is g / ROC of
+        # that year and next year's income grows from the base year. With
+        # ROC = WACC the value is X0 / k [(1 + g) + (gn - g) q**n], q = (1 + g) /
+        # (1 + k): next year's after-tax income capitalised at the cost of
+        # capital when g = gn, so growth after the first year adds no value.
+        if kc - max(high, stable) < 0.005:
+            return
+        res = fcff_two_stage(ebit, tax, high, n, kc, stable, roc=kc, stable_roc=kc)
+        x0 = ebit * (1.0 - tax)
+        q = (1.0 + high) / (1.0 + kc)
+        expected = x0 / kc * ((1.0 + high) + (stable - high) * q**n)
+        if n == 0:
+            expected = x0 * (1.0 + stable) / kc
+        assert res.value == pytest.approx(expected, rel=1e-9)
+        flat = fcff_two_stage(ebit, tax, stable, n, kc, stable, roc=kc, stable_roc=kc)
+        assert flat.value == pytest.approx(x0 * (1.0 + stable) / kc, rel=1e-9)

@@ -51,7 +51,14 @@ import pandas as pd
 
 from .._results import Result
 from .._typing import FloatLike
-from .._validation import apply_mask, as_1d, domain_check, finalize, prepare
+from .._validation import (
+    align_pandas,
+    apply_mask,
+    as_1d,
+    domain_check,
+    finalize,
+    prepare,
+)
 from ..growth import _per_period, transition_path
 from ._ddm import _count, _scalar, _stable_rate_from_return
 from ._engine import DCFResult, discount_cash_flows
@@ -386,8 +393,11 @@ def fcff_stable_fixed_point(
         WACC(E) = k_e \frac{E}{D + E} + k_d (1 - t) \frac{D}{D + E},
 
     with the cost of equity held fixed, as in the book's iteration. The
-    condition is a quadratic in :math:`D + E`; its larger root is the
-    economically meaningful one.
+    condition is a quadratic in :math:`D + E`; the answer is its larger root
+    at which the equity value is positive and the cost of capital exceeds
+    the growth rate (multiplying out the denominator adds a spurious root
+    where :math:`WACC(E) = g_n`, which is discarded). A ``nan`` input is
+    missing: the result is ``nan`` without an error or a warning.
 
     Parameters
     ----------
@@ -451,32 +461,49 @@ def fcff_stable_fixed_point(
     d = _scalar(debt, "debt")
     g = _scalar(stable_growth, "stable_growth")
     c = _scalar(cash, "cash")
-    # (X - C)((ke - g) X - (ke - kd') D) = F X with X = D + E.
-    a = ke - g
-    b = -((ke - kd) * d + a * c + f)
-    q = (ke - kd) * d * c
-    disc = b * b - 4.0 * a * q
-    capital = float("nan")
-    if a > 0.0 and disc >= 0.0:
-        capital = (-b + math.sqrt(disc)) / (2.0 * a)
-    equity = capital - d
     nan = float("nan")
-    mask = domain_check(
-        not (np.isfinite(equity) and equity > 0.0),
+    missing = FCFFFixedPointResult(nan, nan, nan, nan, nan)
+    if any(math.isnan(x) for x in (f, ke, kd, d, g, c)):
+        return missing
+    # Solve in units of the largest amount, so that huge inputs do not
+    # overflow the quadratic: (X - C)((ke - g) X - (ke - kd') D) = F X with
+    # X = (D + E) / scale.
+    scale = max(abs(f), abs(d), abs(c))
+    if not (math.isfinite(scale) and scale > 0.0):
+        scale = 1.0
+    fs, ds, cs = f / scale, d / scale, c / scale
+    a = ke - g
+    b = -((ke - kd) * ds + a * cs + fs)
+    q = (ke - kd) * ds * cs
+    disc = b * b - 4.0 * a * q
+    roots: list[float] = []
+    if a > 0.0 and disc >= 0.0:
+        root = math.sqrt(disc)
+        roots = sorted({(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)}, reverse=True)
+    for x in roots:
+        if not (math.isfinite(x) and x > ds and x > 0.0):
+            continue
+        weight = ds / x
+        kc = ke * (1.0 - weight) + kd * weight
+        if kc <= g:
+            continue
+        operating = fs / (kc - g)
+        # Discard the spurious root of the multiplied-out condition (a loose
+        # tolerance: near a double root the roots lose half their digits).
+        if not math.isclose(operating, x - cs, rel_tol=1e-6, abs_tol=1e-12):
+            continue
+        return FCFFFixedPointResult(
+            equity_value=(operating + cs - ds) * scale,
+            operating_asset_value=operating * scale,
+            firm_value=(operating + cs) * scale,
+            cost_of_capital=kc,
+            debt_to_capital=weight,
+        )
+    domain_check(
+        True,
         "no positive equity value is consistent with the cost of capital weights",
     )
-    if mask is not None:
-        return FCFFFixedPointResult(nan, nan, nan, nan, nan)
-    weight = d / capital
-    kc = ke * (1.0 - weight) + kd * weight
-    operating = f / (kc - g)
-    return FCFFFixedPointResult(
-        equity_value=operating + c - d,
-        operating_asset_value=operating,
-        firm_value=operating + c,
-        cost_of_capital=kc,
-        debt_to_capital=weight,
-    )
+    return missing
 
 
 # ---------------------------------------------------------------------------
@@ -597,23 +624,28 @@ def fcff_n_stage(
     Reinvestment rates above one give negative FCFF (the firm raises
     capital); the dilution is already in the value.
 
+    Per-year inputs given as Series are matched by label, as pandas
+    arithmetic does (an outer join): a year missing from one of them gives
+    ``nan`` for that year and for the value. Lists and arrays are matched
+    by position.
+
     Parameters
     ----------
     base_ebit : float
         Operating income of the current year (adjusted for leases and R&D
         if they are treated as capital).
-    tax_rate : float or array_like
+    tax_rate : float, array_like or pandas.Series
         Tax rate on operating income in each forecast year (effective
         rates are acceptable early on; use the marginal rate in stable
         growth).
     growth : array_like or pandas.Series
         Growth rate of operating income in each forecast year; a Series
         index labels the projection.
-    reinvestment_rate : float or array_like
+    reinvestment_rate : float, array_like or pandas.Series
         Share of after-tax operating income reinvested in each year, net
         capital expenditure plus the change in working capital over
         :math:`EBIT (1 - t)`.
-    cost_of_capital : float or array_like
+    cost_of_capital : float, array_like or pandas.Series
         Cost of capital of each forecast year.
     stable_growth : float
         Growth rate after the forecast.
@@ -658,6 +690,26 @@ def fcff_n_stage(
     fcff_two_stage, fcff_three_stage : Common growth patterns.
     investval.dcf.fcfe_n_stage : The equity counterpart.
 
+    Notes
+    -----
+    The timing follows the book's illustrations: the income of year 1 is
+    the base year's grown at :math:`g_1`, and each year reinvests the
+    share its own growth needs, :math:`RR_t = g_t / ROC_t`. With a return
+    on capital equal to the cost of capital :math:`k` in every year, a
+    two-stage model is worth
+
+    .. math::
+
+        V_0 = \frac{EBIT_0 (1 - t)}{k}
+        \left[(1 + g) + (g_n - g) \left(\frac{1 + g}{1 + k}\right)^n\right],
+
+    which is next year's after-tax operating income capitalised at the cost
+    of capital, :math:`EBIT_1 (1 - t) / k`, when :math:`g = g_n`: growth
+    after the first year adds no value. The first year's growth was paid
+    for by the base year's reinvestment, and when :math:`g \ne g_n` the
+    last high-growth year reinvests for :math:`g` while income grows at
+    :math:`g_n` the year after, which leaves the small second term.
+
     References
     ----------
     .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
@@ -681,6 +733,10 @@ def fcff_n_stage(
     1120.32
     """
     ebit0 = _scalar(base_ebit, "base_ebit")
+    # Per-year Series are paired by label, never by position.
+    growth, tax_rate, reinvestment_rate, cost_of_capital = align_pandas(
+        growth, tax_rate, reinvestment_rate, cost_of_capital
+    )
     g, index = as_1d(growth, "growth")
     n = g.size
     tax = _per_period(tax_rate, n, "tax_rate")

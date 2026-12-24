@@ -1198,3 +1198,63 @@ class TestValuationSignal:
     def test_keyword_only(self):
         with pytest.raises(TypeError):
             valuation_signal(70.0, 30.0, 80.0)
+
+
+class TestReviewRegressions:
+    """Defects found by an independent review of the area (R6)."""
+
+    @pytest.mark.parametrize("value", [1, 0, 1.0, 0.0])
+    def test_flags_must_be_bools(self, value):
+        # ``1 in (True, False)`` is true, so numbers passed for documented
+        # bool flags were accepted.
+        calls = [
+            (lambda: choose_approach(unique=value), "unique"),
+            (lambda: choose_approach(separable_assets=value), "separable_assets"),
+            (
+                lambda: choose_dcf_model(
+                    growth=0.2, economy_growth=0.04, stable_leverage=value
+                ),
+                "stable_leverage",
+            ),
+            (
+                lambda: choose_dcf_model(
+                    growth=0.2,
+                    economy_growth=0.04,
+                    earnings_positive_normal=False,
+                    temporary=value,
+                ),
+                "temporary",
+            ),
+            (
+                lambda: choose_dcf_model(
+                    growth=0.2, economy_growth=0.04, time_limited_advantage=value
+                ),
+                "time_limited_advantage",
+            ),
+            (
+                lambda: choose_multiple(sector="retail", leverage_similar=value),
+                "leverage_similar",
+            ),
+            (
+                lambda: choose_management_case(
+                    investor="small_investor", strong_governance=value
+                ),
+                "strong_governance",
+            ),
+        ]
+        for call, name in calls:
+            with pytest.raises(ValueError, match=name):
+                call()
+
+    def test_numpy_bools_accepted(self):
+        assert choose_approach(unique=np.True_).approach == "dcf"
+        choice = choose_dcf_model(
+            growth=0.08, economy_growth=0.04, time_limited_advantage=np.False_
+        )
+        assert choice.growth_pattern == "two_stage"
+        assert (
+            choose_management_case(
+                investor="small_investor", strong_governance=np.True_
+            ).case
+            == "optimal"
+        )
