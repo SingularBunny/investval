@@ -66,6 +66,7 @@ from ._validation import (
     wrap_like,
 )
 from .dcf import DCFResult, discount_cash_flows
+from .exceptions import ConvergenceError
 from .growth import transition_path
 from .tvm import annuity_present_value, cumulative_discount_factors
 
@@ -832,30 +833,52 @@ def economic_depreciation(
 
 
 def _level_irr(gi: float, gcf: float, n: float, sv: float) -> float:
-    """IRR of -gi now, gcf a year for n years and sv at the end."""
+    r"""IRR of -gi now, gcf a year for n years and sv at the end.
+
+    With ``gi > 0``, ``n > 0`` and ``gcf + sv > 0`` (the domain of
+    :func:`cfroi`) the IRR exists, above -100 %. The NPV is evaluated in a
+    form that cannot overflow: below a zero rate it is multiplied by
+    :math:`(1 + r)^n` (its value at the end of the life), which is finite at
+    -100 % and equals ``gcf + sv > 0`` there; above zero it is the present
+    value, which tends to ``-gi`` as the rate grows. The amounts are scaled
+    by an exact power of two that brings the largest to about ``2**960``, so
+    that small amounts stay normal floats, and the products with
+    :math:`(1 + r)^{\pm n}` are taken in logarithms, so that they cannot
+    underflow. The root is bracketed between -100 % and the first power of 4
+    with a negative NPV; ``inf`` means the IRR exceeds the float range.
+    """
     if not (gi > 0.0 and n > 0.0 and gcf + sv > 0.0) or not math.isfinite(
         gi + gcf + n + sv
     ):
         return float("nan")
+    exponent = 960 - math.frexp(max(gi, abs(gcf), abs(sv)))[1]
+    g, a, s = (math.ldexp(x, exponent) for x in (gi, gcf, sv))
+    at_minus_one = math.ldexp(gcf + sv, exponent)
+    log_g = math.log(g)
+    log_s = math.log(abs(s)) if s else -math.inf
 
     def gap(r: float) -> float:
-        if abs(r) < 1e-12:
-            return gcf * n + sv - gi
-        v = (1.0 + r) ** -n
-        return gcf * (1.0 - v) / r + sv * v - gi
+        if r <= -1.0:
+            return at_minus_one
+        if r == 0.0:
+            return a * n + s - g
+        x = n * math.log1p(r)
+        # g (1 + r)**n and s (1 + r)**-n as exponentials of sums of logarithms:
+        # never as 1 + expm1(x), which cancels when the power is tiny and would
+        # create a spurious root.
+        if r < 0.0:
+            return a * (math.expm1(x) / r) + s - math.exp(log_g + x)
+        return a * (-math.expm1(-x) / r) + math.copysign(math.exp(log_s - x), s) - g
 
-    lo, hi = -0.5, 1.0
-    for _ in range(20):
-        if gap(lo) > 0.0:
-            break
-        lo = -1.0 + (lo + 1.0) / 10.0
-    for _ in range(20):
-        if gap(hi) < 0.0:
-            break
-        hi = 4.0 * hi
-    if gap(lo) * gap(hi) > 0.0:  # pragma: no cover - guarded by the domain check
-        return float("nan")
-    return float(optimize.brentq(gap, lo, hi, xtol=1e-14, maxiter=500))
+    lo, hi = -1.0, 1.0
+    while gap(hi) >= 0.0:
+        lo, hi = hi, 4.0 * hi
+        if math.isinf(hi):
+            return math.inf
+    try:
+        return float(optimize.brentq(gap, lo, hi, xtol=1e-15, maxiter=500))
+    except RuntimeError as exc:  # pragma: no cover - Brent converges on a bracket
+        raise ConvergenceError(f"the CFROI did not converge: {exc}") from exc
 
 
 def cfroi(
@@ -913,14 +936,22 @@ def cfroi(
     Returns
     -------
     float, ndarray or pandas object
-        CFROI as a decimal.
+        CFROI as a decimal. The internal rate of return is found for any
+        valid inputs, however extreme: it lies above -100 % (a value within
+        rounding of -1 means almost all of the investment is lost) and is
+        ``inf`` only when it exceeds the largest floating-point number.
 
     Raises
     ------
     ValueError
         If ``method`` is unknown or ``cost_of_capital`` is missing; or, under
         the ``invalid`` option ``"raise"``, if the gross investment or the
-        life is not positive or the assets never return cash.
+        life is not positive, the assets never return cash (``"irr"``), or
+        the cost of capital (``"economic_depreciation"``) or the inflation
+        rate is at or below -100 %.
+    ConvergenceError
+        If the root finder fails to converge (not expected: the root is
+        always bracketed).
 
     See Also
     --------
@@ -974,6 +1005,9 @@ def cfroi(
     mask = combine_masks(
         domain_check(gi <= 0.0, "gross_investment must be positive"),
         domain_check(n <= 0.0, "n_years must be positive"),
+        None
+        if pi is None
+        else domain_check(pi <= -1.0, "inflation must be greater than -1 (-100 %)"),
     )
     if method == "irr":
         mask = combine_masks(
@@ -986,6 +1020,10 @@ def cfroi(
         )
         result = apply_elementwise(_level_irr, gi, gcf, n, sv)
     else:
+        mask = combine_masks(
+            mask,
+            domain_check(k <= -1.0, "cost_of_capital must be greater than -1 (-100 %)"),
+        )
         with np.errstate(invalid="ignore", divide="ignore"):
             result = (gcf - _economic_depreciation(gi - sv, k, n)) / gi
     if pi is not None:
@@ -1146,7 +1184,7 @@ def cfroi_value_components(
     cost_of_capital : float
         Real cost of capital; must be positive.
     n_years : float
-        Remaining life of the assets in place.
+        Remaining life of the assets in place; must be non-negative.
     new_investments : array_like or pandas.Series, optional
         Gross investment at the start of each future year.
     new_investment_cfroi : float or array_like, optional
@@ -1161,7 +1199,8 @@ def cfroi_value_components(
     ------
     ValueError
         If ``new_investment_cfroi`` is missing or has the wrong length, or
-        (``invalid`` option ``"raise"``) the cost of capital is not positive.
+        (``invalid`` option ``"raise"``) the cost of capital is not positive
+        or the remaining life is negative.
 
     See Also
     --------
@@ -1210,7 +1249,12 @@ def cfroi_value_components(
     mask = domain_check(k <= 0.0, "cost_of_capital must be positive")
     if mask is not None:
         k = float("nan")
-    pv_aip = float(annuity_present_value(c * gi, k, life)) if mask is None else k
+    life_mask = domain_check(life < 0.0, "n_years must be non-negative")
+    pv_aip = (
+        float(annuity_present_value(c * gi, k, life))
+        if mask is None and life_mask is None
+        else float("nan")
+    )
     with np.errstate(invalid="ignore", divide="ignore"):
         npv = c_new * investments / k - investments
         factors = (1.0 + k) ** -np.arange(n, dtype=np.float64)
@@ -1248,11 +1292,13 @@ class RestructuringResult(Result):
 
     Attributes
     ----------
-    action : str, ndarray of str or pandas.Series
+    action : str, None, ndarray of object or pandas.Series
         ``"continue"``, ``"liquidate"`` or ``"divest"``, whichever value is
-        highest (ties resolved in that order).
+        highest (ties resolved in that order); ``None`` (in a Series,
+        pandas' missing value, tested with ``isna``) where a value that was
+        given is missing (``nan``), since the best use is then unknown.
     value : float, ndarray or pandas object
-        The highest of the three values.
+        The highest of the three values (``nan`` where one is missing).
     value_increase : float, ndarray or pandas object
         ``value`` minus the continuing value; zero when continuing is best.
     """
@@ -1330,9 +1376,11 @@ def restructuring_choice(
     dd = np.full_like(cc, -np.inf) if div is None else np.asarray(div, dtype=float)
     cc, ll, dd = np.broadcast_arrays(cc, ll, dd)
     best = np.maximum(cc, np.maximum(ll, dd))
-    action = np.select(
+    chosen = np.select(
         [cc >= np.maximum(ll, dd), ll >= dd], ["continue", "liquidate"], "divest"
     )
+    missing = np.isnan(cc) | np.isnan(ll) | np.isnan(dd)
+    action = np.where(missing, np.array(None, dtype=object), chosen.astype(object))
     inputs = tuple(x for x in (c, liq, div) if x is not None)
     return RestructuringResult(
         action=wrap_like(action, *inputs, name="action"),
@@ -1462,10 +1510,11 @@ def working_capital_effect(
         growth,
         cost_of_capital,
     )
-    mask = combine_masks(
-        domain_check(k <= g, "cost_of_capital must be greater than growth"),
-        domain_check(ratio < 0.0, "target_working_capital_ratio must be non-negative"),
+    rate_mask = domain_check(k <= g, "cost_of_capital must be greater than growth")
+    ratio_mask = domain_check(
+        ratio < 0.0, "target_working_capital_ratio must be non-negative"
     )
+    mask = combine_masks(rate_mask, ratio_mask)
     with np.errstate(invalid="ignore", divide="ignore"):
         operating = (e - (cx - da)) * (1.0 + g)
         sq_fcff = operating - wc * g
@@ -1476,12 +1525,13 @@ def working_capital_effect(
         released = wc - target
         total = asset_value + released
         change = total - sq_value
+    # Each output is blanked only by the checks of the inputs it uses.
     return WorkingCapitalResult(
         status_quo_fcff=finalize(sq_fcff),
-        status_quo_value=finalize(apply_mask(sq_value, mask)),
-        fcff=finalize(fcff),
+        status_quo_value=finalize(apply_mask(sq_value, rate_mask)),
+        fcff=finalize(apply_mask(fcff, ratio_mask)),
         asset_value=finalize(apply_mask(asset_value, mask)),
-        one_time_cash_flow=finalize(released),
+        one_time_cash_flow=finalize(apply_mask(released, ratio_mask)),
         total_value=finalize(apply_mask(total, mask)),
         value_change=finalize(apply_mask(change, mask)),
     )
@@ -1615,6 +1665,28 @@ def firm_value_from_drivers(
     value_driver_sensitivity : Value change for a change in each driver.
     sensitivity_table : Two-way table of values.
     eva_valuation : The same valuation in terms of EVA.
+    investval.dcf.fcff_two_stage : The same two-stage convention.
+
+    Notes
+    -----
+    In theory growth at a return on capital equal to the cost of capital
+    adds no value (ch. 31). In this model it adds a little, because the
+    model follows the book's two-stage convention, the one of
+    :func:`investval.dcf.fcff_two_stage` and of the spreadsheets behind the
+    book's illustrations 31.6 and 32.2: the last forecast year still
+    reinvests at the forecast rate :math:`RR_n`, while the first stable
+    year grows only at :math:`g_n`. By the fundamental growth relation
+    :math:`g_{t+1} = RR_t \times ROC`, that last reinvestment earns
+    :math:`g_n / RR_n` instead of the return on capital. With
+    :math:`ROC = ROC_{st} = k_c` (no transition) the value is exactly
+    :math:`NOPAT_1 / k_c - (RR - RR_{st})\,NOPAT_n / (1 + k_c)^n`: the
+    loss shrinks as the forecast lengthens, so the value rises slowly with
+    ``n_years`` towards :math:`NOPAT_1 / k_c`. For EBIT 100, a 30 % tax
+    rate, a 50 % reinvestment rate, ROC = cost of capital = 10 % and 3 %
+    stable growth it is 721.6 for one year of high growth, 729.5 for twenty
+    and tends to 735.0; with ``n_years=0`` it is 721.0, because year 1 then
+    grows at the stable rate. A transition period that fades growth and
+    reinvestment linearly keeps a drift of the same size.
 
     References
     ----------
@@ -1771,7 +1843,11 @@ def value_driver_sensitivity(
     mode : {"add", "multiply", "replace"}, default "add"
         How a change applies: added to the base value (``0.10`` adds ten
         percentage points to a rate), as a relative change (``base * (1 +
-        change)``) or as the new value itself.
+        change)``) or as the new value itself. An integer input stays an
+        integer when the changed value is whole, so a count such as
+        ``n_years=5`` can be changed by ``0.2`` with ``mode="multiply"``
+        (6 years); a fractional result is passed on as a float, which a
+        model expecting a count rejects.
 
     Returns
     -------
@@ -1835,6 +1911,14 @@ def value_driver_sensitivity(
                 new = base * (1.0 + delta)
             else:
                 new = delta
+            if (
+                mode != "replace"
+                and isinstance(base, numbers.Integral)
+                and not isinstance(base, bool)
+                and np.ndim(new) == 0
+                and math.isclose(float(new), round(float(new)), rel_tol=1e-9)
+            ):
+                new = round(float(new))  # a count (n_years) stays a count
             value = _value_of(valuation(**{**inputs, name: new}))
             percent = value / base_value - 1.0 if base_value != 0.0 else float("nan")
             rows.append((name, delta, new, value, value - base_value, percent))
@@ -1882,7 +1966,8 @@ def sensitivity_table(
     Raises
     ------
     ValueError
-        If a driver is not among ``inputs``.
+        If a driver is not among ``inputs``, or ``rows`` and ``columns`` name
+        the same driver.
 
     See Also
     --------
@@ -1922,6 +2007,10 @@ def sensitivity_table(
     for name in (row_name, column_name):
         if name not in inputs:
             raise ValueError(f"unknown driver {name!r}: not among the inputs")
+    if row_name == column_name:
+        raise ValueError(
+            f"rows and columns must vary different drivers; got {row_name!r} twice"
+        )
     data = [
         [
             _value_of(valuation(**{**inputs, row_name: rv, column_name: cv}))

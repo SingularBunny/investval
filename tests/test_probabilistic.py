@@ -87,10 +87,21 @@ class TestScenarioValue:
         res = pr.scenario_value(values, probs)
         assert res.expected_value == pytest.approx(105.0)
 
-    def test_missing_probability_label_is_invalid(self):
+    def test_missing_probability_is_missing_not_invalid(self):
+        # A label found only among the values gives a missing (nan) probability:
+        # the expected value is unknown, not an error (the check used to flag
+        # nan as "outside [0, 1]"). The other direction already gave nan.
         values = pd.Series({"bull": 120.0, "bear": 60.0})
+        res = pr.scenario_value(values, pd.Series({"bull": 1.0}))
+        assert np.isnan(res.expected_value) and np.isnan(res.std)
+        assert (res.best, res.worst) == (120.0, 60.0)
+        assert np.isnan(res.scenarios.loc["bear", "probability"])
+        other = pr.scenario_value(
+            pd.Series({"bull": 120.0}), pd.Series({"bull": 0.6, "bear": 0.4})
+        )
+        assert np.isnan(other.expected_value)
         with pytest.raises(ValueError, match="between 0 and 1"):
-            pr.scenario_value(values, pd.Series({"bull": 1.0}))
+            pr.scenario_value(values, pd.Series({"bull": 1.2, "bear": -0.2}))
 
     @given(
         st.lists(st.floats(-1e6, 1e6), min_size=1, max_size=8),
@@ -288,11 +299,15 @@ class TestDecisionTree:
             "time",
             "cash_flow",
             "discount_rate",
+            "discount_factor",
             "pv_cash_flow",
             "cumulative_pv",
             "value",
             "incremental_value",
         ]
+        # Undated nodes sit at their parent's date: "Success" at year 3.
+        assert nodes.loc["Drug / Test / Phase 2 / Type 1 / Success", "time"] == 3.0
+        assert nodes.loc["Drug / Test / Failure", "time"] == 0.0
 
     def test_node_discount_rate_overrides_and_inherits(self):
         tree = pr.ChanceNode(
@@ -313,6 +328,127 @@ class TestDecisionTree:
         assert res.value == pytest.approx(100.0)
         assert res.nodes.loc["root / risky / payoff", "discount_rate"] == 0.12
 
+    def test_discounting_is_stage_by_stage(self):
+        # A rate set on the node dated year 7 covers its stage, years 3-7; the
+        # first three years stay at the tree's 10 %. The cash flow used to be
+        # discounted at 8 % from today: 100 / 1.08^7 = 58.35 instead of 55.22.
+        tree = pr.ChanceNode(
+            "root",
+            [
+                (
+                    1.0,
+                    pr.ChanceNode(
+                        "year 3",
+                        [(1.0, pr.EndNode("cash", 100.0, time=7, discount_rate=0.08))],
+                        time=3,
+                    ),
+                )
+            ],
+        )
+        res = pr.decision_tree_value(tree, discount_rate=0.10)
+        assert res.value == pytest.approx(100.0 / (1.1**3 * 1.08**4))
+        assert res.value == pytest.approx(55.22, abs=0.005)
+        factors = res.nodes["discount_factor"]
+        assert factors["root / year 3"] == pytest.approx(1.1**-3)
+        assert factors["root / year 3 / cash"] == pytest.approx(res.value / 100.0)
+        # The same rate on the year-3 node covers years 0-3 as well.
+        tree = pr.ChanceNode(
+            "root",
+            [
+                (
+                    1.0,
+                    pr.ChanceNode(
+                        "year 3",
+                        [(1.0, pr.EndNode("cash", 100.0, time=7))],
+                        time=3,
+                        discount_rate=0.08,
+                    ),
+                )
+            ],
+        )
+        assert pr.decision_tree_value(tree, discount_rate=0.10).value == (
+            pytest.approx(100.0 / 1.08**7)
+        )
+
+    @pytest.mark.book
+    def test_rates_that_differ_across_the_tree(self):
+        # p. 1237-1238: the cash flows of a drug for both types of diabetes may be
+        # safer (8 %) than those of a drug for one type (12 %). Setting the rates on
+        # the development nodes (year 7) discounts years 3-7 at them and the first
+        # three years at the 10 % of the tree.
+        def develop(investment, cash_flow, rate):
+            annuity = tvm.annuity_present_value(1.0, rate, 15)
+            return pr.EndNode(
+                "Develop", -investment + cash_flow * annuity, time=7, discount_rate=rate
+            )
+
+        tree = pr.ChanceNode(
+            "Phase 2",
+            [
+                (
+                    0.5,
+                    pr.ChanceNode("Both", [(1.0, develop(600.0, 400.0, 0.08))], time=3),
+                ),
+                (
+                    0.5,
+                    pr.ChanceNode("One", [(1.0, develop(500.0, 125.0, 0.12))], time=3),
+                ),
+            ],
+        )
+        res = pr.decision_tree_value(tree, discount_rate=0.10)
+        both = (-600.0 + 400.0 * tvm.annuity_present_value(1.0, 0.08, 15)) / (
+            1.1**3 * 1.08**4
+        )
+        one = (-500.0 + 125.0 * tvm.annuity_present_value(1.0, 0.12, 15)) / (
+            1.1**3 * 1.12**4
+        )
+        assert res.value == pytest.approx(0.5 * both + 0.5 * one)
+
+    def test_undated_node_sits_at_its_parent_date(self):
+        # An undated child of a year-3 node used to be dated today (time 0.0).
+        tree = pr.ChanceNode(
+            "root", [(1.0, pr.EndNode("sell", 200.0))], cash_flow=-50.0, time=3
+        )
+        res = pr.decision_tree_value(tree, discount_rate=0.10)
+        assert res.value == pytest.approx(150.0 / 1.1**3)
+        assert res.nodes.loc["root / sell", "time"] == 3.0
+
+    def test_node_dated_before_its_parent(self):
+        tree = pr.ChanceNode("root", [(1.0, pr.EndNode("early", 1.0, time=1))], time=3)
+        with pytest.raises(ValueError, match="before its parent"):
+            pr.decision_tree_value(tree)
+        with pytest.raises(ValueError, match="before its parent"):
+            pr.decision_tree_value(pr.EndNode("past", 1.0, time=-1.0))
+
+    def test_rate_at_or_below_minus_100_percent(self):
+        # Used to give a complex number (rate -150 %, half a year) or raise
+        # ZeroDivisionError (-100 %, one year).
+        half_year = pr.EndNode("x", 100.0, time=0.5)
+        with pytest.raises(ValueError, match="discount_rate must be greater than -1"):
+            pr.decision_tree_value(half_year, discount_rate=-1.5)
+        with pytest.raises(ValueError, match="greater than -1"):
+            pr.decision_tree_value(pr.EndNode("x", 100.0, time=1, discount_rate=-1.0))
+        with iv.config_context(invalid="nan"):
+            res = pr.decision_tree_value(half_year, discount_rate=-1.5)
+        assert isinstance(res.value, float) and np.isnan(res.value)
+        tree = pr.ChanceNode(
+            "c",
+            [
+                (0.5, pr.EndNode("bad", 10.0, time=1, discount_rate=-2.0)),
+                (0.5, pr.EndNode("good", 11.0, time=1)),
+            ],
+        )
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            res = pr.decision_tree_value(tree, discount_rate=0.10)
+        assert np.isnan(res.value)
+        assert res.nodes.loc["c / good", "pv_cash_flow"] == pytest.approx(10.0)
+
+    def test_missing_probability_propagates(self):
+        tree = pr.ChanceNode(
+            "c", [(float("nan"), pr.EndNode("a", 1.0)), (0.5, pr.EndNode("b", 2.0))]
+        )
+        assert np.isnan(pr.decision_tree_value(tree).value)
+
     @given(
         st.lists(
             st.tuples(st.floats(-1e3, 1e3), st.floats(0.0, 30.0)),
@@ -323,11 +459,39 @@ class TestDecisionTree:
     )
     @settings(max_examples=50)
     def test_chain_of_certain_branches_is_a_present_value(self, flows, rate):
+        flows = sorted(flows, key=lambda flow: flow[1])  # stages run forwards
         node: object = pr.EndNode("end")
         for k, (cash, time) in enumerate(reversed(flows)):
             node = pr.ChanceNode(f"n{k}", [(1.0, node)], cash_flow=cash, time=time)
         res = pr.decision_tree_value(node, discount_rate=rate)
         expected = sum(c / (1 + rate) ** t for c, t in flows)
+        assert res.value == pytest.approx(expected, rel=1e-9, abs=1e-9)
+
+    @given(
+        st.lists(
+            st.tuples(
+                st.floats(-1e3, 1e3), st.floats(0.0, 10.0), st.floats(-0.05, 0.3)
+            ),
+            min_size=1,
+            max_size=6,
+        )
+    )
+    @settings(max_examples=50)
+    def test_chain_with_a_rate_per_stage_compounds_the_stages(self, stages):
+        # Stage k lasts d_k years at rate r_k; the k-th cash flow is discounted
+        # by the product of the factors of stages 1..k.
+        times = np.cumsum([d for _, d, _ in stages])
+        node: object = pr.EndNode("end")
+        for k in reversed(range(len(stages))):
+            cash, _, r = stages[k]
+            node = pr.ChanceNode(
+                f"n{k}", [(1.0, node)], cash_flow=cash, time=times[k], discount_rate=r
+            )
+        res = pr.decision_tree_value(node)
+        factor, expected = 1.0, 0.0
+        for cash, d, r in stages:
+            factor /= (1 + r) ** d
+            expected += cash * factor
         assert res.value == pytest.approx(expected, rel=1e-9, abs=1e-9)
 
     def test_invalid_probabilities(self):
@@ -595,6 +759,58 @@ class TestSimulate:
         assert res.probability_below(0.25) == pytest.approx(0.25, abs=0.02)
         text = res.summary()
         assert "percentiles" in text and len(text.splitlines()) < 40
+
+    def test_invalid_draws_are_left_out_of_every_statistic(self):
+        # A cost of capital uniform on [0, 10 %] against 3 % growth: about 30 % of
+        # the draws have no value (nan under the nan policy). Every statistic used
+        # to be nan and probability_below counted the nan draws as "not below".
+        def value(k):
+            with iv.config_context(invalid="nan"):
+                return tvm.growing_perpetuity_present_value(10.0, k, 0.03)
+
+        with pytest.warns(InvalidInputWarning, match="draws have no finite value"):
+            res = pr.simulate(
+                value, {"k": stats.uniform(0.0, 0.10)}, n_draws=10_000, random_state=0
+            )
+        v = res.values.to_numpy()
+        finite = v[np.isfinite(v)]
+        assert res.n_invalid == v.size - finite.size
+        assert 0.25 < res.n_invalid / v.size < 0.35
+        assert res.mean == pytest.approx(finite.mean())
+        assert res.median == pytest.approx(np.median(finite))
+        assert res.std == pytest.approx(finite.std(ddof=1))
+        assert res.standard_error == pytest.approx(res.std / np.sqrt(finite.size))
+        assert (res.minimum, res.maximum) == (finite.min(), finite.max())
+        assert_allclose(res.percentiles, np.percentile(finite, res.percentiles.index))
+        assert res.probability_below(200.0) == pytest.approx(np.mean(finite < 200.0))
+        assert res.quantile(0.2) == pytest.approx(np.quantile(finite, 0.2))
+        assert "n_invalid" in res.summary()
+
+    def test_infinite_draws_are_invalid(self):
+        with pytest.warns(InvalidInputWarning, match="2 of 4"):
+            res = pr.simulate(
+                lambda x: np.where(x > 2.5, np.inf, x),
+                {"x": lambda rng, n: np.array([1.0, 2.0, 3.0, 4.0])},
+                n_draws=4,
+            )
+        assert res.n_invalid == 2
+        assert (res.mean, res.maximum) == (1.5, 2.0)
+        assert res.probability_below(np.inf) == 1.0
+
+    def test_no_finite_draw(self):
+        with pytest.warns(InvalidInputWarning):
+            res = pr.simulate(
+                lambda x: np.full_like(x, np.nan), {"x": stats.norm()}, n_draws=10
+            )
+        assert res.n_invalid == 10
+        assert np.isnan(res.mean) and np.isnan(res.std) and np.isnan(res.minimum)
+        assert res.percentiles.isna().all()
+        assert np.isnan(res.probability_below(0.0)) and np.isnan(res.quantile(0.5))
+
+    def test_all_finite_draws_report_none_invalid(self):
+        res = pr.simulate(lambda x: x, {"x": stats.norm()}, n_draws=50, random_state=1)
+        assert res.n_invalid == 0
+        assert np.isnan(res.probability_below(float("nan")))
 
     def test_margin_of_safety_threshold(self):
         # Box on p. 1246: a 20 % margin of safety means buying below the value

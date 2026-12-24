@@ -136,7 +136,9 @@ capital:
   types) at the end of year 7 and the drug earns $300 million a year (type
   1), $125 million (type 2) or $400 million (both) for 15 years.
 
-Each node's cash flow is paid when the node is reached, at its ``time``:
+Each node's cash flow is paid when the node is reached, at its ``time``
+(years from today); a node without a ``time``, such as the decision after
+a successful phase 3, sits at its parent's date:
 
 .. code-block:: python
 
@@ -208,7 +210,16 @@ Which discount rate?
 
 Probability-weighted cash flows are expected values, not risk-free ones:
 discount them at a risk-adjusted rate. The rate may differ along the tree
-(a node's ``discount_rate`` applies to it and to the nodes below). The
+as the risk ahead changes; the book's example discounts the cash flows of
+a drug that treats both types of diabetes at 8 % and those of a drug for
+one type at 12 %. Discounting is stage by stage: a node's
+``discount_rate`` covers the stage that ends at the node, from its
+parent's date to its own, and the stages below it unless they set their
+own, and the factors of the stages on a path multiply. A rate of 8 % on
+the development node of year 7 below a phase-3 node of year 3, in a tree
+discounted at 10 %, discounts its cash flow by :math:`1.10^3 \times
+1.08^4`; the column ``discount_factor`` of the node table shows the
+product. The
 opposite mistake is to use a rate that already includes the chance of
 failure. A venture capitalist who values a $400 million exit in five years
 at a 35 % target rate gets $89.20 million; if the right rate for the risk
@@ -300,6 +311,14 @@ Pitfalls
   simulated values after discounting at a risk-adjusted rate counts risk
   twice, and the dispersion includes risk a diversified investor does not
   bear.
+* Draws that cannot be valued (a cost of capital drawn below the growth
+  rate, for example, gives ``nan`` under the ``invalid="nan"`` option) are
+  kept in ``res.values`` but left out of every statistic:
+  :func:`~investval.probabilistic.simulate` warns, and ``res.n_invalid``
+  counts them. They are rarely a random subset (a cost of capital just
+  above the growth rate gives the highest values, one just below gives
+  none), so a large count biases the statistics: narrow the distributions
+  instead.
 
 Choosing an approach
 ====================

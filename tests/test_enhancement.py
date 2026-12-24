@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from decimal import Decimal, localcontext
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,7 +13,7 @@ import investval as iv
 from investval import enhancement as en
 from investval import tvm
 from investval.cost_of_capital import capm_cost_of_equity, lever_beta, wacc
-from investval.dcf import discount_cash_flows
+from investval.dcf import discount_cash_flows, fcff_two_stage
 from investval.exceptions import InvalidInputWarning
 
 # ---------------------------------------------------------------------------
@@ -387,7 +389,7 @@ class TestEVAValuation:
         base = en.eva_valuation(
             100.0, [12.0], [5.0], 0.10, stable_growth=0.02, stable_roc=0.10
         )
-        other = en.eva_valuation(
+        same = en.eva_valuation(
             100.0,
             [12.0],
             [5.0],
@@ -396,7 +398,21 @@ class TestEVAValuation:
             stable_roc=0.10,
             terminal_ebit_after_tax=12.0 * 1.02,
         )
-        assert other.value == pytest.approx(base.value)
+        assert same.value == pytest.approx(base.value)
+        # A different first stable year moves the value by its terminal FCFF
+        # multiple, (1 - g / ROC) / (k - g), discounted one year; EVA = DCF holds.
+        other = en.eva_valuation(
+            100.0,
+            [12.0],
+            [5.0],
+            0.10,
+            stable_growth=0.02,
+            stable_roc=0.10,
+            terminal_ebit_after_tax=13.0,
+        )
+        slope = (1 - 0.02 / 0.10) / (0.10 - 0.02) / 1.10
+        assert other.value - base.value == pytest.approx((13.0 - 12.24) * slope)
+        assert other.value == pytest.approx(other.dcf_value)
 
     def test_series_index_labels_projection(self):
         nopat = pd.Series([12.0, 13.0], index=[2026, 2027])
@@ -503,6 +519,91 @@ class TestCFROI:
                 gi, gcf, n, sv, method="economic_depreciation", cost_of_capital=rate
             )
             assert alt == pytest.approx(rate, abs=1e-7)
+
+    @pytest.mark.parametrize(
+        ("gi", "gcf", "n", "sv", "expected"),
+        [
+            # Almost all of the investment lost in one year: CFROI = -1 + 1e-17,
+            # which rounds to -1 (used to raise ZeroDivisionError).
+            (1.0, 1e-17, 1, 0.0, -1.0),
+            # Paying 1 a year for 40 years to get 1 + 1e-9 back: CFROI about
+            # -1 + 1e-9 (used to raise OverflowError).
+            (100.0, -1.0, 40, 1.0 + 1e-9, -1.0 + 1e-9),
+            # (1 + r) = 1/3 solves 15 ((1 + r)^n - 1) + 15 = 100 (1 + r)^n up to
+            # 100 / 3^n; n = 1100 used to overflow.
+            (100.0, -10.0, 40, 15.0, -2.0 / 3.0),
+            (100.0, -10.0, 1100, 15.0, -2.0 / 3.0),
+            # Long life: the perpetuity rate 10 / 100 (used to overflow).
+            (100.0, 10.0, 2000, 0.0, 0.10),
+            # Very high CFROI, about gcf / gi (used to give nan silently).
+            (1.0, 1e13, 10, 0.0, 1e13),
+        ],
+    )
+    def test_extreme_inputs_give_the_root(self, gi, gcf, n, sv, expected):
+        assert en.cfroi(gi, gcf, n, sv) == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+    def test_cfroi_beyond_the_float_range_is_inf(self):
+        assert en.cfroi(1e-300, 1e10, 1, 0.0) == np.inf
+
+    @given(
+        st.floats(1e-3, 1e6),
+        st.floats(-1e3, 1e3),
+        st.integers(1, 3000),
+        st.floats(0.0, 1e4),
+    )
+    @settings(max_examples=200)
+    def test_never_fails_on_valid_inputs(self, gi, gcf, n, sv):
+        # Valid inputs always give the root: the exact NPV (50-digit decimals)
+        # changes sign across it, from positive below to negative above.
+        if gcf + sv <= 0.0:
+            return
+        rate = en.cfroi(gi, gcf, n, sv)
+        assert isinstance(rate, float) and rate >= -1.0
+
+        def npv(u):  # u = 1 + rate
+            v = 1 / u
+            annuity = Decimal(n) if v == 1 else v * (1 - v**n) / (1 - v)
+            return -Decimal(gi) + Decimal(gcf) * annuity + Decimal(sv) * v**n
+
+        with localcontext() as ctx:
+            ctx.prec = 50
+            u = Decimal(1) + Decimal(rate)
+            # Accurate to 1e-9 in the rate (relative above 100 %); subnormal
+            # amounts such as a salvage value of 5e-324 allow no better.
+            width = Decimal("1e-9") * max(1, abs(Decimal(rate)))
+            assert npv(u + width) <= 0
+            if u > width:
+                assert npv(u - width) >= 0
+
+    def test_economic_depreciation_method_checks_cost_of_capital(self):
+        # Same domain as economic_depreciation itself (cost of capital > -100 %).
+        kw = {"method": "economic_depreciation", "cost_of_capital": -1.5}
+        with pytest.raises(ValueError, match="cost_of_capital"):
+            en.economic_depreciation(100.0, -1.5, 10)
+        with pytest.raises(ValueError, match="cost_of_capital"):
+            en.cfroi(2431.0, 390.0, 10, 607.8, **kw)
+        with pytest.raises(ValueError, match="cost_of_capital"):
+            en.cfroi(2431.0, 390.0, 10, 607.8, **{**kw, "cost_of_capital": -1.0})
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(en.economic_depreciation(100.0, -1.5, 10))
+            out = en.cfroi(
+                2431.0,
+                390.0,
+                10,
+                607.8,
+                method="economic_depreciation",
+                cost_of_capital=np.array([0.08, -1.5]),
+            )
+        assert out[0] == pytest.approx(0.1087, abs=5e-5) and np.isnan(out[1])
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            en.cfroi(2431.0, 390.0, 10, 607.8, **kw)
+
+    def test_invalid_inflation(self):
+        with pytest.raises(ValueError, match="inflation"):
+            en.cfroi(2431.0, 390.0, 10, 607.8, inflation=-2.0)
+        with iv.config_context(invalid="nan"):
+            out = en.cfroi(2431.0, 390.0, 10, 607.8, inflation=np.array([0.02, -1.0]))
+        assert np.isfinite(out[0]) and np.isnan(out[1])
 
     def test_nominal_option(self):
         real = en.cfroi(2431.0, 390.0, 10, 607.8)
@@ -646,6 +747,18 @@ class TestCFROIValueComponents:
         with pytest.raises(ValueError, match="new_investment_cfroi"):
             en.cfroi_value_components(0.12, 100.0, 0.08, 10, new_investments=[1.0])
 
+    def test_negative_life_is_invalid(self):
+        # A remaining life of -5 years used to give a negative value (-70.40).
+        with pytest.raises(ValueError, match="n_years"):
+            en.cfroi_value_components(0.12, 100.0, 0.08, -5)
+        with iv.config_context(invalid="nan"):
+            res = en.cfroi_value_components(
+                0.12, 100.0, 0.08, -5, new_investments=[10.0], new_investment_cfroi=0.1
+            )
+        assert np.isnan(res.pv_assets_in_place) and np.isnan(res.value)
+        assert res.pv_future_investments == pytest.approx(10.0 * 0.1 / 0.08 - 10.0)
+        assert en.cfroi_value_components(0.12, 100.0, 0.08, 0).value == 0.0
+
 
 # ---------------------------------------------------------------------------
 # Value enhancement levers (ch. 31)
@@ -690,6 +803,25 @@ class TestRestructuringChoice:
     def test_needs_an_alternative(self):
         with pytest.raises(ValueError, match="liquidation_value"):
             en.restructuring_choice(100.0)
+
+    def test_missing_value_gives_no_decision(self):
+        # A comparison with nan used to fall through to "divest" (or "liquidate").
+        res = en.restructuring_choice(100.0, float("nan"), 50.0)
+        assert res.action is None
+        assert np.isnan(res.value) and np.isnan(res.value_increase)
+        assert en.restructuring_choice(float("nan"), 80.0, 50.0).action is None
+        res = en.restructuring_choice(
+            pd.Series({"A": 100.0, "B": 100.0}),
+            pd.Series({"A": 130.0}),  # no liquidation value for B
+            pd.Series({"A": 50.0, "B": 60.0}),
+        )
+        assert res.action["A"] == "liquidate" and pd.isna(res.action["B"])
+        assert res.action.isna().tolist() == [False, True]
+        assert np.isnan(res.value["B"]) and res.value_increase["A"] == 30.0
+        arr = en.restructuring_choice(
+            np.array([100.0, np.nan]), divestiture_value=120.0
+        )
+        assert arr.action.tolist() == ["divest", None]
 
 
 class TestWorkingCapitalEffect:
@@ -737,6 +869,22 @@ class TestWorkingCapitalEffect:
         assert np.isnan(res.total_value[1]) and np.isfinite(res.total_value[0])
         with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
             en.working_capital_effect(10.0, 5.0, 3.0, 200.0, 40.0, 0.1, 0.10, 0.10)
+
+    def test_each_output_blanked_only_by_its_own_inputs(self):
+        # A negative target ratio used to blank the status-quo value (which does
+        # not use it) and leave the target FCFF and the cash released finite.
+        with iv.config_context(invalid="nan"):
+            bad_ratio = en.working_capital_effect(
+                10.0, 5.0, 3.0, 200.0, 40.0, -0.1, 0.03, 0.10
+            )
+            bad_rate = en.working_capital_effect(
+                10.0, 5.0, 3.0, 200.0, 40.0, 0.1, 0.10, 0.10
+            )
+        assert bad_ratio.status_quo_value == pytest.approx(100.57, abs=0.005)
+        assert np.isnan(bad_ratio.fcff) and np.isnan(bad_ratio.one_time_cash_flow)
+        assert np.isnan(bad_ratio.total_value) and np.isnan(bad_ratio.value_change)
+        assert np.isnan(bad_rate.status_quo_value) and np.isnan(bad_rate.total_value)
+        assert np.isfinite(bad_rate.fcff) and bad_rate.one_time_cash_flow == 20.0
 
 
 class TestFirmValueFromDrivers:
@@ -812,8 +960,32 @@ class TestFirmValueFromDrivers:
                 100.0, 0.3, 0.5, roc, n, 0.10, stable_growth=0.03, stable_roc=0.10
             ).value
 
-        assert value(10, 0.20) > value(5, 0.20)
-        assert value(10, 0.10) == pytest.approx(value(5, 0.10), rel=0.02)
+        assert value(10, 0.20) > value(5, 0.20) + 50.0
+        # At ROC = cost of capital the length adds almost nothing; what it adds
+        # is the book's two-stage convention: the year-n reinvestment (50 %) funds
+        # only stable growth (3 %, a 30 % reinvestment at 10 %), a loss of
+        # (0.5 - 0.3) NOPAT_n / 1.1^n that shrinks as n grows (ch. 31 says growth
+        # at ROC = k adds no value; this is the exact size of the model's drift).
+        nopat_1 = 100.0 * 1.05 * 0.7
+        for n in (1, 5, 10, 20, 50):
+            nopat_n = nopat_1 * 1.05 ** (n - 1)
+            drift = (0.5 - 0.3) * nopat_n / 1.1**n
+            assert value(n, 0.10) == pytest.approx(nopat_1 / 0.10 - drift, rel=1e-12)
+        assert value(0, 0.10) == pytest.approx(100.0 * 1.03 * 0.7 / 0.10, rel=1e-12)
+        assert value(1, 0.10) == pytest.approx(721.64, abs=0.005)
+        assert value(20, 0.10) == pytest.approx(729.48, abs=0.005)
+
+    def test_same_convention_as_the_two_stage_fcff_model(self):
+        # The drift above is not specific to this module: the ch. 15 two-stage
+        # FCFF model of investval.dcf gives the same values.
+        for n in (0, 1, 7, 20):
+            ours = en.firm_value_from_drivers(
+                100.0, 0.3, 0.5, 0.12, n, 0.10, stable_growth=0.03, stable_roc=0.10
+            ).value
+            theirs = fcff_two_stage(
+                100.0, 0.3, 0.06, n, 0.10, 0.03, reinvestment_rate=0.5, stable_roc=0.10
+            ).value
+            assert ours == pytest.approx(theirs, rel=1e-12)
 
     @pytest.mark.book
     def test_sap_status_quo_illustration_31_6(self):
@@ -1031,6 +1203,37 @@ class TestSensitivity:
         assert table.columns.name == "stable_growth"
         assert table.loc[0.10, 0.03] == pytest.approx(self._model(**self.BASE).value)
         assert table.loc[0.09, 0.03] > table.loc[0.11, 0.03]
+
+    def test_same_driver_on_both_axes_raises(self):
+        # The column value used to override the row value silently.
+        f = lambda a, b: a * 10 + b  # noqa: E731
+        with pytest.raises(ValueError, match="different drivers"):
+            en.sensitivity_table(
+                f, {"a": 1.0, "b": 0.0}, ("a", [1.0, 2.0]), ("a", [3.0, 4.0])
+            )
+
+    def test_integer_driver_stays_integer(self):
+        # n_years=5 changed by +20 % used to reach the model as 6.0 and raise
+        # "n_years must be an integer"; 10 x 1.1 is 11.000000000000002 in floats.
+        table = en.value_driver_sensitivity(
+            self._model, self.BASE, {"n_years": [0.2, -0.4]}, mode="multiply"
+        )
+        assert table["input_value"].tolist() == [6, 3]
+        expected = self._model(**{**self.BASE, "n_years": 6}).value
+        assert table.loc[("n_years", 0.2), "value"] == pytest.approx(expected)
+        longer = en.value_driver_sensitivity(
+            self._model,
+            {**self.BASE, "n_years": 10},
+            {"n_years": [0.1]},
+            mode="multiply",
+        )
+        assert longer["input_value"].iloc[0] == 11
+        added = en.value_driver_sensitivity(self._model, self.BASE, {"n_years": [1.0]})
+        assert added["input_value"].iloc[0] == 6
+        with pytest.raises(TypeError, match="n_years must be an integer"):
+            en.value_driver_sensitivity(
+                self._model, self.BASE, {"n_years": [0.1]}, mode="multiply"
+            )
 
     def test_errors(self):
         f = lambda a: a  # noqa: E731

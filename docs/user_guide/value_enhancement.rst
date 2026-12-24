@@ -167,9 +167,16 @@ The length of the high-growth period
 Excess returns attract competition, so they last only as long as barriers
 to entry: brands, patents and licences, switching costs, cost advantages.
 Extending them adds value only when the firm earns more than its cost of
-capital; with returns equal to the cost of capital, ``n_years`` does not
-matter. :func:`~investval.enhancement.sensitivity_table` shows two drivers
-at a time:
+capital. With returns equal to the cost of capital a longer period should
+add nothing; in the model it adds a little (721.6 with one year of high
+growth, 729.5 with twenty, for the firm below if it earned only its 10 %
+cost of capital), an
+artefact of the book's two-stage convention: the last high-growth year
+still reinvests at the high-growth rate, but the next year grows only at
+the stable rate, so that reinvestment earns less than the cost of capital
+(the notes of :func:`~investval.enhancement.firm_value_from_drivers` give
+the exact size). :func:`~investval.enhancement.sensitivity_table` shows two
+drivers at a time:
 
 .. code-block:: python
 

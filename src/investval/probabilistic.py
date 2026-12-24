@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Union
@@ -54,6 +55,7 @@ from ._validation import (
     finalize,
     prepare,
 )
+from .exceptions import InvalidInputWarning
 
 __all__ = [
     "ChanceNode",
@@ -144,6 +146,9 @@ def scenario_value(values: Any, probabilities: Any = None) -> ScenarioResult:
         If there are no scenarios, the lengths differ or a DataFrame lacks a
         ``value`` column; or, under the ``invalid`` option ``"raise"``, if a
         probability is outside [0, 1] or the probabilities do not sum to one.
+        A missing (``nan``) value or probability, for example a scenario
+        label found in only one of two Series, is not invalid: the expected
+        value is then ``nan``.
 
     See Also
     --------
@@ -204,7 +209,7 @@ def scenario_value(values: Any, probabilities: Any = None) -> ScenarioResult:
             )
         mask = combine_masks(
             domain_check(
-                bool(np.any(~((p >= 0.0) & (p <= 1.0)))),
+                bool(np.any((p < 0.0) | (p > 1.0))),
                 "probabilities must be between 0 and 1",
             ),
             domain_check(
@@ -244,11 +249,12 @@ class EndNode:
     cash_flow : float, default 0.0
         Cash flow received (positive) or paid (negative) on reaching the
         node, or the value at that date of all later cash flows.
-    time : float, default 0.0
-        Date of the cash flow, in years from today.
+    time : float, optional
+        Date of the node and its cash flow, in years from today; not before
+        the parent's date. Defaults to the parent's date (today for a root).
     discount_rate : float, optional
-        Rate for this node's cash flow; inherited from the parent when
-        omitted.
+        Rate of the stage that ends at this node, from the parent's date to
+        its own; inherited from the parent when omitted.
 
     See Also
     --------
@@ -258,12 +264,12 @@ class EndNode:
     --------
     >>> from investval.probabilistic import EndNode
     >>> EndNode("Take the money", 20.0)
-    EndNode(name='Take the money', cash_flow=20.0, time=0.0, discount_rate=None)
+    EndNode(name='Take the money', cash_flow=20.0, time=None, discount_rate=None)
     """
 
     name: str
     cash_flow: float = 0.0
-    time: float = 0.0
+    time: float | None = None
     discount_rate: float | None = None
 
 
@@ -281,11 +287,13 @@ class ChanceNode:
     cash_flow : float, default 0.0
         Cash flow on reaching the node, for example the cost of the test
         whose outcome the node represents.
-    time : float, default 0.0
-        Date of the cash flow, in years from today.
+    time : float, optional
+        Date of the node and its cash flow, in years from today; not before
+        the parent's date. Defaults to the parent's date (today for a root).
     discount_rate : float, optional
-        Rate for this node's cash flow and, unless they set their own, for
-        the nodes below it; inherited from the parent when omitted.
+        Rate of the stage that ends at this node (from the parent's date to
+        its own) and, unless they set their own, of the stages below it;
+        inherited from the parent when omitted.
 
     See Also
     --------
@@ -304,7 +312,7 @@ class ChanceNode:
     name: str
     branches: Sequence[tuple[float, Node]]
     cash_flow: float = 0.0
-    time: float = 0.0
+    time: float | None = None
     discount_rate: float | None = None
 
     def __post_init__(self) -> None:
@@ -327,11 +335,13 @@ class DecisionNode:
         abandoning).
     cash_flow : float, default 0.0
         Cash flow on reaching the node.
-    time : float, default 0.0
-        Date of the cash flow, in years from today.
+    time : float, optional
+        Date of the node and its cash flow, in years from today; not before
+        the parent's date. Defaults to the parent's date (today for a root).
     discount_rate : float, optional
-        Rate for this node's cash flow and, unless they set their own, for
-        the nodes below it; inherited from the parent when omitted.
+        Rate of the stage that ends at this node (from the parent's date to
+        its own) and, unless they set their own, of the stages below it;
+        inherited from the parent when omitted.
 
     See Also
     --------
@@ -348,7 +358,7 @@ class DecisionNode:
     name: str
     choices: Sequence[Node]
     cash_flow: float = 0.0
-    time: float = 0.0
+    time: float | None = None
     discount_rate: float | None = None
 
     def __post_init__(self) -> None:
@@ -378,7 +388,10 @@ class DecisionTreeResult(Result):
         ``branch_probability`` (conditional, for children of chance nodes),
         ``probability`` (of reaching the node under the optimal decisions),
         ``optimal`` (whether the node lies on the optimal strategy),
-        ``time``, ``cash_flow``, ``discount_rate``, ``pv_cash_flow``,
+        ``time`` (the node's date, its parent's when not given),
+        ``cash_flow``, ``discount_rate`` (rate of the stage ending at the
+        node), ``discount_factor`` (product of the stage factors from today
+        to the node's date), ``pv_cash_flow``,
         ``cumulative_pv`` (present value of the cash flows on the path from
         the root to the node: the book's end-node values), ``value``
         (expected cumulative present value given that the node is reached:
@@ -406,7 +419,9 @@ class DecisionTreeResult(Result):
 class _Evaluated:
     node: Any
     kind: str
+    time: float
     rate: float
+    factor: float
     pv_cash_flow: float
     cumulative_pv: float
     value: float
@@ -433,15 +448,41 @@ def _check_names(children: Sequence[Any], parent: str) -> None:
         raise ValueError(f"the children of {parent!r} must have distinct names")
 
 
-def _evaluate(node: Any, cumulative: float, rate: float) -> _Evaluated:
+def _checked_rate(rate: Any, name: str) -> float:
+    """A discount rate after the domain check: ``nan`` if invalid (policy)."""
+    r = float(rate)
+    mask = domain_check(r <= -1.0, f"{name} must be greater than -1 (-100 %)")
+    return float("nan") if mask is not None else r
+
+
+def _evaluate(
+    node: Any, cumulative: float, rate: float, parent_time: float, parent_factor: float
+) -> _Evaluated:
+    """Evaluate ``node`` reached at ``parent_time`` with discount factor ``parent_factor``.
+
+    The stage from the parent's date to the node's date is discounted at the
+    node's rate (its own or the inherited one), and the factors of the
+    stages multiply along the path: stage-by-stage compounding.
+    """
     kind = _kind(node)
-    r = rate if node.discount_rate is None else float(node.discount_rate)
-    time = float(node.time)
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        pv = float(node.cash_flow) / (1.0 + r) ** time
+    r = (
+        rate
+        if node.discount_rate is None
+        else _checked_rate(node.discount_rate, f"the discount rate of {node.name!r}")
+    )
+    time = parent_time if node.time is None else float(node.time)
+    if time < parent_time:
+        raise ValueError(
+            f"node {node.name!r} is dated {time:g} years from today, before its "
+            f"parent ({parent_time:g}): a stage cannot end before it starts"
+        )
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        factor = float(parent_factor * np.exp(-(time - parent_time) * np.log1p(r)))
+    cash = float(node.cash_flow)
+    pv = 0.0 if cash == 0.0 else cash * factor
     cum = cumulative + pv
     if kind == "end":
-        return _Evaluated(node, kind, r, pv, cum, cum, [], None)
+        return _Evaluated(node, kind, time, r, factor, pv, cum, cum, [], None)
     if kind == "chance":
         if not node.branches:
             raise ValueError(f"chance node {node.name!r} needs at least one branch")
@@ -449,7 +490,7 @@ def _evaluate(node: Any, cumulative: float, rate: float) -> _Evaluated:
         probs = np.array([float(p) for p, _ in node.branches])
         mask = combine_masks(
             domain_check(
-                bool(np.any(~((probs >= 0.0) & (probs <= 1.0)))),
+                bool(np.any((probs < 0.0) | (probs > 1.0))),
                 f"branch probabilities of {node.name!r} must be between 0 and 1",
             ),
             domain_check(
@@ -457,22 +498,31 @@ def _evaluate(node: Any, cumulative: float, rate: float) -> _Evaluated:
                 f"branch probabilities of {node.name!r} must sum to one",
             ),
         )
-        children = [(float(p), _evaluate(child, cum, r)) for p, child in node.branches]
+        children = [
+            (float(p), _evaluate(child, cum, r, time, factor))
+            for p, child in node.branches
+        ]
         value = (
             float("nan")
             if mask is not None
             else float(sum(p * child.value for p, child in children))
         )
-        return _Evaluated(node, kind, r, pv, cum, value, children, None)
+        return _Evaluated(node, kind, time, r, factor, pv, cum, value, children, None)
     if not node.choices:
         raise ValueError(f"decision node {node.name!r} needs at least one choice")
     _check_names(node.choices, node.name)
-    choices = [(math.nan, _evaluate(child, cum, r)) for child in node.choices]
+    choices = [
+        (math.nan, _evaluate(child, cum, r, time, factor)) for child in node.choices
+    ]
     child_values = np.array([child.value for _, child in choices])
     if np.any(np.isnan(child_values)):
-        return _Evaluated(node, kind, r, pv, cum, float("nan"), choices, None)
+        return _Evaluated(
+            node, kind, time, r, factor, pv, cum, float("nan"), choices, None
+        )
     best = int(np.argmax(child_values))
-    return _Evaluated(node, kind, r, pv, cum, float(child_values[best]), choices, best)
+    return _Evaluated(
+        node, kind, time, r, factor, pv, cum, float(child_values[best]), choices, best
+    )
 
 
 def decision_tree_value(
@@ -488,6 +538,23 @@ def decision_tree_value(
     decisions taken optimally as each risk resolves; the end nodes give the
     range of outcomes.
 
+    Discounting is stage by stage. The stage that ends at a node runs from
+    its parent's date to its own and is discounted at the node's rate (its
+    own ``discount_rate`` or the one inherited from above), and the factors
+    of the stages on the path multiply:
+
+    .. math::
+
+        DF_{node} = DF_{parent} \, (1 + r_{node})^{-(t_{node} - t_{parent})}.
+
+    The rate may thus change along the tree as the risk ahead changes (the
+    book suggests 8 % for the cash flows of a drug that treats both types of
+    diabetes and 12 % for one that treats a single type): setting
+    ``discount_rate=0.08`` on the node dated year 7 below a node dated year
+    3, in a tree discounted at 10 %, discounts its cash flow by
+    :math:`1.10^3 \times 1.08^4`, not :math:`1.08^7`. With one rate the
+    factor is :math:`(1 + r)^{-t}` for every node.
+
     Values compare present values today, including costs already paid on
     the way (the book's convention); ``incremental_value`` in the node table
     excludes them, which is what matters for a decision at that node.
@@ -497,9 +564,10 @@ def decision_tree_value(
     root : ChanceNode, DecisionNode or EndNode
         Root of the tree.
     discount_rate : float, default 0.0
-        Discount rate for the cash flows of nodes that set none and inherit
-        none. Use a risk-adjusted rate: probability-weighted cash flows are
-        expected values, not certainty equivalents.
+        Discount rate for the stages of nodes that set none and inherit
+        none, starting with the stage from today to the root's date. Use a
+        risk-adjusted rate: probability-weighted cash flows are expected
+        values, not certainty equivalents.
 
     Returns
     -------
@@ -511,9 +579,12 @@ def decision_tree_value(
     TypeError
         If the tree contains something other than a node.
     ValueError
-        If a chance node has no branches, a decision node no choices, or
-        siblings share a name; or, under the ``invalid`` option ``"raise"``,
-        if branch probabilities are outside [0, 1] or do not sum to one.
+        If a chance node has no branches, a decision node no choices,
+        siblings share a name, or a node is dated before its parent; or,
+        under the ``invalid`` option ``"raise"``, if branch probabilities are
+        outside [0, 1] or do not sum to one, or a discount rate is at or
+        below -100 %. A missing (``nan``) probability, cash flow or rate
+        makes the values that depend on it ``nan``.
 
     See Also
     --------
@@ -553,7 +624,9 @@ def decision_tree_value(
     >>> res.value, res.decisions["Choice"]
     (30.0, 'Play')
     """
-    evaluated = _evaluate(root, 0.0, float(discount_rate))
+    evaluated = _evaluate(
+        root, 0.0, _checked_rate(discount_rate, "discount_rate"), 0.0, 1.0
+    )
     rows: list[dict[str, Any]] = []
     decisions: dict[str, str] = {}
 
@@ -577,9 +650,10 @@ def decision_tree_value(
                 "branch_probability": branch_probability,
                 "probability": probability if optimal else 0.0,
                 "optimal": optimal,
-                "time": float(node.time),
+                "time": item.time,
                 "cash_flow": float(node.cash_flow),
                 "discount_rate": item.rate,
+                "discount_factor": item.factor,
                 "pv_cash_flow": item.pv_cash_flow,
                 "cumulative_pv": item.cumulative_pv,
                 "value": item.value,
@@ -726,26 +800,37 @@ def implied_probability_of_success(
 class SimulationResult(Result):
     """Distribution of value from a Monte Carlo simulation.
 
+    A draw whose value is not finite (``nan`` from a valuation that hit an
+    invalid or missing input, or an infinite value) is *invalid*: it stays
+    in ``values`` but every statistic, :meth:`probability_below` and
+    :meth:`quantile` use only the finite draws, ``n_invalid`` counts the
+    others, and :func:`simulate` warns when there are any. Dropping draws
+    can bias the statistics (the invalid draws are rarely a random subset),
+    so look at why they fail.
+
     Attributes
     ----------
     values : pandas.Series
-        Value of each draw, indexed like ``draws``.
+        Value of each draw, indexed like ``draws``, invalid draws included.
     draws : pandas.DataFrame
         Inputs of each draw, one column per input.
     mean : float
-        Average value over the draws: the expected value.
+        Average value over the finite draws: the expected value.
     median : float
         Median value.
     std : float
         Standard deviation of the values (sample, ``ddof=1``).
     standard_error : float
-        Standard error of the mean, ``std / sqrt(n_draws)``.
+        Standard error of the mean, ``std / sqrt(n)`` with ``n`` the number
+        of finite draws.
     minimum : float
         Lowest value.
     maximum : float
         Highest value.
     percentiles : pandas.Series
         Values at the requested percentiles (index: percentile, 0-100).
+    n_invalid : int
+        Number of draws without a finite value, left out of the statistics.
     """
 
     values: pd.Series
@@ -757,6 +842,11 @@ class SimulationResult(Result):
     minimum: float
     maximum: float
     percentiles: pd.Series
+    n_invalid: int
+
+    def _finite(self) -> np.ndarray:
+        values = self.values.to_numpy(dtype=np.float64)
+        return values[np.isfinite(values)]
 
     def probability_below(self, threshold: float) -> float:
         """Share of the draws with a value below ``threshold``.
@@ -772,9 +862,13 @@ class SimulationResult(Result):
         Returns
         -------
         float
-            Fraction of draws with ``value < threshold``.
+            Fraction of the finite draws with ``value < threshold``; ``nan``
+            when no draw is finite or the threshold is missing.
         """
-        return float(np.mean(self.values.to_numpy() < threshold))
+        finite = self._finite()
+        if not finite.size or math.isnan(threshold):
+            return float("nan")
+        return float(np.mean(finite < threshold))
 
     def quantile(self, q: FloatLike) -> Any:
         """Value below which a share ``q`` of the draws falls.
@@ -790,10 +884,14 @@ class SimulationResult(Result):
         Returns
         -------
         float or ndarray
-            Quantile(s) of the simulated values.
+            Quantile(s) of the finite simulated values (``nan`` when none is
+            finite).
         """
         levels = np.asarray(q, dtype=np.float64)
-        return finalize(np.quantile(self.values.to_numpy(), levels))
+        finite = self._finite()
+        if not finite.size:
+            return finalize(np.full(levels.shape, np.nan))
+        return finalize(np.quantile(finite, levels))
 
     def summary(self) -> str:
         """Return a plain-text report: statistics and percentiles, not the draws.
@@ -914,6 +1012,12 @@ def simulate(
         If ``n_draws`` is below 2, a percentile is outside [0, 100], the
         correlation matrix is invalid or names unknown inputs, or a
         vectorized valuation does not return one value per draw.
+
+    Warns
+    -----
+    InvalidInputWarning
+        If some draws have no finite value: the statistics then use only the
+        finite draws, and ``n_invalid`` on the result counts the others.
 
     See Also
     --------
@@ -1045,21 +1149,32 @@ def simulate(
             )
             values[i] = float(outcome.value if hasattr(outcome, "value") else outcome)
     series = pd.Series(values, index=draws.index, name="value")
-    std = float(np.std(values, ddof=1))
+    finite = values[np.isfinite(values)]
+    n_valid = int(finite.size)
+    if n_valid < n:
+        warnings.warn(
+            f"{n - n_valid} of {n} draws have no finite value; the statistics use "
+            f"the other {n_valid} draws (see SimulationResult.n_invalid)",
+            InvalidInputWarning,
+            stacklevel=2,
+        )
+    nan = float("nan")
+    std = float(np.std(finite, ddof=1)) if n_valid > 1 else nan
     return SimulationResult(
         values=series,
         draws=draws,
-        mean=float(np.mean(values)),
-        median=float(np.median(values)),
+        mean=float(np.mean(finite)) if n_valid else nan,
+        median=float(np.median(finite)) if n_valid else nan,
         std=std,
-        standard_error=std / math.sqrt(n),
-        minimum=float(np.min(values)),
-        maximum=float(np.max(values)),
+        standard_error=std / math.sqrt(n_valid) if n_valid else nan,
+        minimum=float(np.min(finite)) if n_valid else nan,
+        maximum=float(np.max(finite)) if n_valid else nan,
         percentiles=pd.Series(
-            np.percentile(values, levels),
+            np.percentile(finite, levels) if n_valid else np.full(levels.shape, nan),
             index=pd.Index([_level(x) for x in levels], name="percentile"),
             name="value",
         ),
+        n_invalid=n - n_valid,
     )
 
 
