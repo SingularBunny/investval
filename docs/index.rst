@@ -13,8 +13,8 @@ and the special cases of the book, from banks to start-ups and real estate.
 The library is in alpha: the interface may change before version 1.0.
 
 It was built and tested against the Russian translation («Инвестиционная
-оценка. Инструменты и методы оценки любых активов», Альпина Паблишер, 2025),
-whose chapters match the English ones; the documentation cites its pages,
+оценка. Инструменты и методы оценки любых активов», 11th Russian edition,
+Альпина Паблишер, 2025), whose chapters match the English ones; the documentation cites its pages,
 and :doc:`glossary` maps the names in the code to its terms. The book's
 worked examples are called *illustrations* and numbered by chapter
 (illustration 13.1 is the first example of chapter 13).
@@ -31,7 +31,7 @@ It is built in the image of NumPy, pandas and scikit-learn:
   from data (regression betas, regressions of multiples, historical growth);
   they work in scikit-learn pipelines and cross-validation, though
   scikit-learn is not a dependency.
-* **Tested against the book.** 540 tests recompute the book's illustrations
+* **Tested against the book.** 566 tests recompute the book's illustrations
   from its printed inputs; 3,644 tests in all. Where the book misprints a
   number, :doc:`book_errata` says so.
 
@@ -39,15 +39,20 @@ It is built in the image of NumPy, pandas and scikit-learn:
 
    import investval as iv
 
-   # Consolidated Edison, book illustration 13.1: the cost of equity from the
-   # capital asset pricing model, then the Gordon growth model
-   ke = iv.cost_of_capital.capm_cost_of_equity(0.035, beta=0.80, equity_risk_premium=0.05)
+   # Consolidated Edison, book illustration 13.1. The capital asset pricing model
+   # gives the cost of equity, risk-free rate + beta x equity risk premium = 7.5 %.
+   ke = iv.cost_of_capital.capm_cost_of_equity(
+       riskfree_rate=0.035, beta=0.80, equity_risk_premium=0.05
+   )
+   # The Gordon growth model values a dividend that grows at a constant rate
+   # forever, next year's dividend / (cost of equity - growth).
    iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035)
    # 57.44 (the book prints 57.46 after rounding intermediate results)
 
-The reference tables of the book describe markets at the start of 2011:
-they reproduce its examples, but are not current market data; every function
-that reads one accepts your own.
+The reference tables of the book describe markets at the start of 2011 or
+earlier. They reproduce its examples but are not current market data. The
+functions that read a table take it as an argument (``table=`` or the values
+themselves), so current numbers can be passed instead.
 
 .. toctree::
    :maxdepth: 2

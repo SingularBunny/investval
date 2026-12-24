@@ -4,9 +4,9 @@
 Getting started
 ===============
 
-You do not need the book to use investval: every function documents its
-formula and its inputs, and the user guide explains each method. The
-references to the book (chapter, illustration, page of the Russian
+You do not need the book to use investval. Every function documents its
+inputs and their units, the formula it computes and a runnable example, and
+the user guide explains each method. The references to the book (chapter, illustration, page of the Russian
 edition) are there so that readers of the book can find the method behind
 a function, and the other way round.
 
@@ -72,7 +72,9 @@ With a stable growth rate equal to the risk-free rate:
 .. code-block:: python
 
    >>> import investval as iv
-   >>> ke = iv.cost_of_capital.capm_cost_of_equity(0.035, beta=0.80, equity_risk_premium=0.05)
+   >>> ke = iv.cost_of_capital.capm_cost_of_equity(
+   ...     riskfree_rate=0.035, beta=0.80, equity_risk_premium=0.05
+   ... )
    >>> round(ke, 4)
    0.075
    >>> round(iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035), 2)
@@ -89,7 +91,9 @@ costs of equity, columns stable growth rates.
    >>> import numpy as np
    >>> rates = np.array([[0.07], [0.075], [0.08]])
    >>> growth = np.array([0.025, 0.03, 0.035])
-   >>> iv.dcf.ddm_gordon(2.22 * (1 + growth), rates, growth).round(2)
+   >>> iv.dcf.ddm_gordon(
+   ...     next_dividend=2.22 * (1 + growth), cost_of_equity=rates, growth=growth
+   ... ).round(2)
    array([[50.57, 57.16, 65.65],
           [45.51, 50.81, 57.44],
           [41.37, 45.73, 51.06]])
@@ -100,15 +104,18 @@ pandas objects keep their labels:
 
    >>> import pandas as pd
    >>> betas = pd.Series({"Con Ed": 0.80, "Exelon": 0.70})
-   >>> iv.cost_of_capital.capm_cost_of_equity(0.035, betas, 0.05)
+   >>> iv.cost_of_capital.capm_cost_of_equity(
+   ...     riskfree_rate=0.035, beta=betas, equity_risk_premium=0.05
+   ... )
    Con Ed    0.075
    Exelon    0.070
    dtype: float64
 
 A model with several outputs returns a result object. Here the Procter &
-Gamble two-stage dividend model of illustration 13.3: earnings per share of
-$3.82 growing 10 % a year for five years with half paid out, then 3 %
-forever:
+Gamble two-stage dividend model of illustration 13.3. Earnings per share of
+$3.82 grow 10 % a year for five years with half paid out, then 3 % forever.
+In stable growth the return on equity is 12 %, which sets the payout ratio
+at 1 - 3 %/12 % = 75 %, and the cost of equity rises from 8 % to 8.5 %:
 
 .. code-block:: python
 
@@ -131,7 +138,8 @@ For a grid, switch the meaningless cells to ``nan`` for a block of code:
 
    >>> with iv.config_context(invalid="nan"):
    ...     grid = iv.tvm.growing_perpetuity_present_value(
-   ...         1.0, np.array([[0.03], [0.05]]), np.array([0.02, 0.04])
+   ...         next_payment=1.0, rate=np.array([[0.03], [0.05]]),
+   ...         growth=np.array([0.02, 0.04]),
    ...     )
    >>> grid.round(2)
    array([[100.  ,    nan],

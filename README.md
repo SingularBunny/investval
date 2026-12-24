@@ -1,29 +1,30 @@
 # investval
 
 **The valuation methods of Aswath Damodaran's *Investment Valuation* as a Python library,
-built in the image of NumPy, pandas and scikit-learn.** Alpha: the interface may still change
-before version 1.0.
+built in the image of NumPy, pandas and scikit-learn.** This is an alpha release, and the
+interface may still change before version 1.0.
 
 *Investment Valuation: Tools and Techniques for Determining the Value of Any Asset*
 (3rd edition, Wiley, 2012) is a standard textbook on valuing companies and assets. investval
-gives each of its methods one tested, documented implementation: discounted cash flow (DCF)
+turns its methods into tested, documented Python code. They cover discounted cash flow (DCF)
 models, valuation with multiples of comparable firms, option pricing applied to valuation,
 and the book's special cases, from banks and young firms to acquisitions and real estate.
-It is meant for analysts, students and developers who value companies in Python; the
-documentation explains every method, so the book is a companion rather than a prerequisite.
+It is meant for analysts, students and developers who value companies in Python. The
+documentation explains the methods, so the book is a companion rather than a prerequisite.
 
 [Русская версия](README.ru.md)
 
 ## How the book is referenced
 
 The library was built and tested against the Russian translation («Инвестиционная оценка»,
-Альпина Паблишер, 2025), which follows the English chapters one to one. Docstrings cite the
-chapter and section; tests and the documentation also cite the page of the Russian edition.
-The book's worked examples are called *illustrations* and numbered by chapter (illustration
-13.1 is the first example of chapter 13); 540 tests recompute them from the book's printed
-inputs. Where a printed number is a misprint, the documentation says so: more than 250 cases
-are listed in `docs/book_errata.rst`. `docs/glossary.rst` maps the English names in the code
-to the Russian terms of the translation.
+11th Russian edition, Альпина Паблишер, 2025), which follows the English chapters one to one.
+Docstrings cite the chapter and section; tests and the documentation also cite the page of the
+Russian edition. The book's worked examples are called *illustrations* and numbered by chapter
+(illustration 13.1 is the first example of chapter 13); 566 tests recompute them from the
+book's printed inputs. Where a printed number is a misprint or a rounding of the exact result,
+the documentation says so, and `docs/book_errata.rst` lists all 261 such cases with their
+cause. `docs/glossary.rst` maps the English names in the code to the Russian terms of the
+translation.
 
 ## What it does for you
 
@@ -34,18 +35,19 @@ to the Russian terms of the translation.
 * **pandas labels are respected.** Series are matched by their labels, as in pandas
   arithmetic; year-by-year projections and comparison tables are DataFrames.
 * **Estimators with the scikit-learn interface** for the methods that learn from data, such
-  as a regression beta or a regression of multiples on fundamentals: `fit`, fitted attributes
-  like `beta_`, `predict`, `score`. They work in scikit-learn pipelines and cross-validation,
-  but scikit-learn itself is not required.
+  as a regression beta or a regression of multiples on fundamentals. They have `fit`, fitted
+  attributes like `beta_`, `predict` and `score`, and work in scikit-learn pipelines and
+  cross-validation, but scikit-learn itself is not required.
 * **Result objects.** A model that produces more than one number returns a frozen dataclass
   with the value, its components and a projection table, plus `summary()`, `to_series()` and
   an HTML view in Jupyter. Single formulas return plain numbers.
 * **Invalid inputs raise** by default, because a wrong valuation is worse than an exception;
   for sensitivity grids they can be turned into `nan` instead (see the last example).
 
-In numbers: 22 modules, 426 public functions, 85 result classes, 8 estimators; 3,644 tests
-with 96 % line and branch coverage; checked on Python 3.12 with the oldest supported versions
-of NumPy (1.26), SciPy (1.12) and pandas (2.2.2), and on Python 3.14 with the newest.
+In numbers, the library has 21 modules (listed below), 426 public functions, 85 result classes
+and 7 estimators. Its 3,644 tests cover 96 % of lines and branches and pass on Python 3.12
+with the oldest supported versions of NumPy (1.26), SciPy (1.12) and pandas (2.2.2), and on
+Python 3.14 with the newest.
 
 ## Installation
 
@@ -84,14 +86,14 @@ round(iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.
 # and three growth rates (columns).
 rates = np.array([[0.07], [0.075], [0.08]])
 growth = np.array([0.025, 0.03, 0.035])
-iv.dcf.ddm_gordon(2.22 * (1 + growth), rates, growth).round(2)
+iv.dcf.ddm_gordon(next_dividend=2.22 * (1 + growth), cost_of_equity=rates, growth=growth).round(2)
 # array([[50.57, 57.16, 65.65],
 #        [45.51, 50.81, 57.44],
 #        [41.37, 45.73, 51.06]])
 
 # pandas objects keep their labels.
 betas = pd.Series({"Con Ed": 0.80, "Exelon": 0.70})
-iv.cost_of_capital.capm_cost_of_equity(0.035, betas, 0.05)
+iv.cost_of_capital.capm_cost_of_equity(riskfree_rate=0.035, beta=betas, equity_risk_premium=0.05)
 # Con Ed    0.075
 # Exelon    0.070
 # dtype: float64
@@ -101,7 +103,9 @@ Models return result objects with a projection table:
 
 ```python
 # Procter & Gamble (book illustration 13.3): earnings per share of $3.82 growing 10 % a year
-# for five years with half of them paid out, then 3 % forever.
+# for five years with half of them paid out, then 3 % forever. In stable growth the return
+# on equity is 12 %, which sets the payout ratio at 1 - 3 %/12 % = 75 %, and the cost of
+# equity rises from 8 % to 8.5 %.
 res = iv.dcf.ddm_two_stage(
     base_eps=3.82, high_growth=0.10, n_years=5, cost_of_equity=0.08,
     stable_growth=0.03, payout_ratio=0.50, stable_roe=0.12, stable_cost_of_equity=0.085,
@@ -117,17 +121,17 @@ print(res.summary())                                 # the value, its components
 ```
 
 Option pricing reaches beyond traded options. A patent is an option to launch a product
-(chapter 28): here the product's cash flows are worth $500 million today, launching costs
-$600 million, the patent runs 20 more years and the value of the product varies with a
-standard deviation of 35 % a year.
+(chapter 28). Here the product's cash flows are worth $500 million today, launching costs
+$600 million, the patent runs 20 more years, the value of the product varies with a
+standard deviation of 35 % a year and the risk-free rate is 7 %.
 
 ```python
-patent = iv.options.option_to_delay(500.0, strike=600.0, maturity=20.0,
+patent = iv.options.option_to_delay(underlying=500.0, strike=600.0, maturity=20.0,
                                     volatility=0.35, riskfree_rate=0.07)
 round(patent.value, 2)                               # 112.68
 ```
 
-Launching today would lose $100 million, yet the patent is worth $112.68 million: all of it
+Launching today would lose $100 million, yet the patent is worth $112.68 million. All of it
 is the value of being able to wait. Each year of waiting gives up one of the 20 years of
 protected cash flows, so the function charges a cost of delay of 1/20 = 5 % a year, the
 option's dividend yield (`patent.dividend_yield`).
@@ -137,8 +141,9 @@ Invalid inputs raise by default. In a sensitivity grid, switch the cells that ma
 
 ```python
 with iv.config_context(invalid="nan"):
-    grid = iv.tvm.growing_perpetuity_present_value(1.0, np.array([[0.03], [0.05]]),
-                                                   np.array([0.02, 0.04]))
+    grid = iv.tvm.growing_perpetuity_present_value(
+        next_payment=1.0, rate=np.array([[0.03], [0.05]]), growth=np.array([0.02, 0.04])
+    )
 grid.round(2)
 # array([[100.  ,    nan],
 #        [ 33.33, 100.  ]])
@@ -150,7 +155,7 @@ Modules follow the chapters of the book (`docs/book_map.rst` has the full map).
 
 | Module | Chapters | Content |
 |---|---|---|
-| `tvm` | 2 | time value of money: discounting, annuities, perpetuities, NPV, IRR, bonds |
+| `tvm` | 2 | time value of money: discounting, annuities, perpetuities, net present value (NPV), internal rate of return (IRR), bonds |
 | `accounting` | 3, 9 | profitability, financial ratios, capitalised R&D and operating leases, normalised earnings |
 | `risk`, `efficiency` | 4, 6 | portfolio risk and factor models; tests of market efficiency such as event studies |
 | `rates` | 7 | risk-free rates, historical and implied equity risk premiums, country risk |
@@ -170,8 +175,8 @@ Modules follow the chapters of the book (`docs/book_map.rst` has the full map).
 | `probabilistic` | 33 | scenario analysis, decision trees, Monte Carlo simulation |
 | `datasets` | 7, 8 | the book's reference tables (default spreads, risk premiums), each with its source and date |
 
-The book's tables describe markets at the start of 2011 or earlier: they reproduce its
-examples, but they are not current data. Functions that read a table take it as an argument
+The book's tables describe markets at the start of 2011 or earlier. They reproduce its
+examples but are not current data. Functions that read a table take it as an argument
 (`table=` or the values themselves), so you can pass current numbers.
 
 ## Documentation
@@ -191,5 +196,5 @@ code that accepts pandas objects instead of functions tied to DataFrame columns.
 ## License
 
 BSD 3-Clause, the license of NumPy, pandas and scikit-learn (see [LICENSE](LICENSE)). The
-library implements the methods of the book; it supplies no market data and is not
+library implements the methods of the book; it supplies no current market data and is not
 investment advice.
