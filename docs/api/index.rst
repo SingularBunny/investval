@@ -89,8 +89,8 @@ Additions to the book
 =====================
 
 Methods the book does not cover, added for checking and qualifying valuations: the IAAO
-ratio study, conformal prediction intervals, and auction premia and win
-probabilities.
+ratio study, conformal prediction intervals, auction premia and win probabilities, and
+time on the market and the cost of vacancy.
 
 .. autosummary::
    :toctree: generated
@@ -99,6 +99,7 @@ probabilities.
    ratio_study
    intervals
    auctions
+   survival
 
 Infrastructure
 ==============

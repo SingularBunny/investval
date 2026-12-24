@@ -38,6 +38,7 @@ from . import (
     ratio_study,
     real_estate,
     risk,
+    survival,
     tvm,
     young_firms,
 )
@@ -77,6 +78,7 @@ __all__ = [
     "real_estate",
     "risk",
     "set_config",
+    "survival",
     "tvm",
     "young_firms",
 ]

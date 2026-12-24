@@ -21,7 +21,7 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
-Current development version: `0.2.0.dev2`.
+Current development version: `0.2.0.dev3`.
 
 ### Added
 
@@ -45,6 +45,11 @@ Current development version: `0.2.0.dev2`.
   as a point mass at the start plus empirical or lognormal positive premia, with an interval
   of the contested share clustered by auction day; `win_probability`, `sufficient_bid`,
   `expected_purchase_price` and `expected_auction_npv` with a maximum price.
+- `investval.survival` (an addition to the book): Kaplan–Meier with right censoring and
+  delayed entry, Greenwood bands and the median's Brookmeyer–Crowley interval; the restricted
+  mean time; `CoxProportionalHazards` (Efron or Breslow ties, delayed entry, Grambsch–Therneau
+  test, concordance); rent-cut breakeven and net gain; `listing_durations` from repeated
+  observations of listings.
 
 ### Changed
 
