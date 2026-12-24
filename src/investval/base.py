@@ -156,6 +156,23 @@ class BaseEstimator:
     def _check_is_fitted(self) -> None:
         check_is_fitted(self)
 
+    def __sklearn_tags__(self) -> Any:
+        """Describe the estimator to scikit-learn 1.6 or newer.
+
+        scikit-learn calls this method itself (in cross-validation, for
+        example), so the import below only runs when scikit-learn is
+        installed; investval does not depend on it.
+        """
+        from sklearn.utils import Tags, TargetTags
+
+        return Tags(
+            estimator_type=None,
+            target_tags=TargetTags(required=False),
+            transformer_tags=None,
+            regressor_tags=None,
+            classifier_tags=None,
+        )
+
 
 def _equal(a: Any, b: Any) -> bool:
     if a is b:
@@ -249,6 +266,19 @@ def clone(estimator: Any) -> Any:
 
 class RegressorMixin:
     """Mixin adding :meth:`score` (coefficient of determination) to regressors."""
+
+    # Read by scikit-learn before version 1.6.
+    _estimator_type = "regressor"
+
+    def __sklearn_tags__(self) -> Any:
+        """Describe the estimator to scikit-learn 1.6 or newer as a regressor."""
+        from sklearn.utils import RegressorTags
+
+        tags = super().__sklearn_tags__()  # type: ignore[misc]
+        tags.estimator_type = "regressor"
+        tags.regressor_tags = RegressorTags()
+        tags.target_tags.required = True
+        return tags
 
     def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
         """Return the coefficient of determination :math:`R^2` of the prediction.

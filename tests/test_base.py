@@ -127,3 +127,31 @@ def test_score_matches_a_reordered_y_by_label():
     )
     with pytest.raises(ValueError, match="same periods"):
         est.score(X, y.set_axis(list("abcz")))
+
+
+def test_sklearn_cross_validation_and_pipelines():
+    # The estimators claim to work with scikit-learn tools without depending
+    # on scikit-learn; check it whenever scikit-learn is installed.
+    pytest.importorskip("sklearn")
+    pd = pytest.importorskip("pandas")
+    from sklearn.base import is_regressor
+    from sklearn.model_selection import KFold, cross_val_score
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    from investval.multiples import MultiplesRegression
+
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(
+        {"growth": rng.uniform(0, 0.3, 60), "payout": rng.uniform(0.1, 0.9, 60)}
+    )
+    y = 8 + 40 * X["growth"] + 5 * X["payout"] + rng.normal(0, 1, 60)
+    assert is_regressor(MultiplesRegression())
+    scores = cross_val_score(
+        MultiplesRegression(), X, y, cv=KFold(5, shuffle=True, random_state=0)
+    )
+    assert scores.shape == (5,) and (scores > 0.5).all()
+    pipe = make_pipeline(StandardScaler(), MultiplesRegression()).fit(
+        X.to_numpy(), y.to_numpy()
+    )
+    assert pipe.score(X.to_numpy(), y.to_numpy()) > 0.5

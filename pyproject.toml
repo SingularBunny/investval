@@ -44,6 +44,7 @@ Source = "https://github.com/investval/investval"
 [dependency-groups]
 test = [
     "pytest>=8.1",
+    "scikit-learn>=1.6",  # only to test compatibility; not a runtime dependency
     "pytest-cov>=5",
     "hypothesis>=6.100",
     "numpydoc>=1.8",
