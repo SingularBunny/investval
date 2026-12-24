@@ -32,6 +32,12 @@ from investval.real_estate import (
     property_interest_coverage,
     real_estate_tax_rate,
 )
+from investval.tax import FlatTax
+from investval.tax.russia import (
+    PersonalIncomeTax,
+    SimplifiedIncomeTax,
+    SimplifiedProfitTax,
+)
 from investval.tvm import future_value, growing_perpetuity_present_value
 
 # ---------------------------------------------------------------------------
@@ -244,6 +250,111 @@ class TestIncomeAndCashFlows:
         assert np.isnan(out[1])
         with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
             assert np.isnan(property_fcff(100.0, 10.0, 5.0, 2.0))
+
+
+class TestPropertyCashFlowsWithTaxRegime:
+    """The ``tax=`` argument: a regime from :mod:`investval.tax`."""
+
+    @given(
+        st.floats(-1e7, 1e7),
+        st.floats(0.0, 1e6),
+        st.floats(0.0, 1e6),
+        st.floats(0.0, 1e6),
+        st.floats(0.0, 1.0),
+        st.floats(-1e6, 1e6),
+    )
+    def test_flat_tax_is_tax_rate(self, noi, interest, dep, capex, t, borrowing):
+        assert property_fcfe(
+            noi, interest, dep, capex, tax=FlatTax(t), net_borrowing=borrowing
+        ) == property_fcfe(noi, interest, dep, capex, t, net_borrowing=borrowing)
+        assert property_fcff(noi, dep, capex, tax=FlatTax(t)) == property_fcff(
+            noi, dep, capex, t
+        )
+
+    def test_flat_tax_reproduces_the_book(self):
+        # Illustration 26.2: the equity cash flow of year 1.
+        out = property_fcfe(
+            7_101_363.0, 3_957_737.0, 2_000_000.0, 1_545_000.0, tax=FlatTax(0.38)
+        )
+        assert out == pytest.approx(1_164_048, abs=0.5)
+
+    def test_exactly_one_of_tax_rate_and_tax(self):
+        with pytest.raises(ValueError, match="exactly one"):
+            property_fcfe(100.0, 1.0, 10.0, 5.0, 0.3, tax=FlatTax(0.3))
+        with pytest.raises(ValueError, match="exactly one"):
+            property_fcff(100.0, 10.0, 5.0)
+        with pytest.raises(TypeError, match="TaxRegime"):
+            property_fcff(100.0, 10.0, 5.0, tax=0.3)
+
+    def test_regime_on_revenue_needs_operating_expenses(self):
+        """NOI alone cannot be taxed on revenue; guessing would be silent."""
+        with pytest.raises(ValueError, match="operating_expenses"):
+            property_fcfe(300_000.0, 0.0, 0.0, 0.0, tax=SimplifiedIncomeTax())
+
+    def test_simplified_income_tax_charges_contributions(self):
+        # Rent 480,000, expenses 180,000: NOI 300,000; the proprietor's
+        # burden is 59,190 although 6 % of the rent is 28,800.
+        out = property_fcfe(
+            300_000.0,
+            0.0,
+            0.0,
+            10_000.0,
+            tax=SimplifiedIncomeTax(),
+            operating_expenses=180_000.0,
+        )
+        assert out == pytest.approx(300_000 - 59_190 - 10_000)
+        other = property_fcff(
+            300_000.0,
+            0.0,
+            10_000.0,
+            tax=SimplifiedIncomeTax(has_other_activity=True),
+            operating_expenses=180_000.0,
+        )
+        assert other == pytest.approx(300_000 - 1_800 - 10_000)
+
+    def test_interest_is_deducted_where_the_regime_deducts_it(self):
+        regime = SimplifiedProfitTax()
+        out = property_fcfe(
+            1_500_000.0, 200_000.0, 0.0, 0.0, tax=regime, operating_expenses=500_000.0
+        )
+        res = regime.breakdown(
+            2_000_000.0, operating_expenses=500_000.0, interest_expense=200_000.0
+        )
+        assert out == pytest.approx(1_500_000 - 200_000 - res.total)
+
+    def test_series_and_arrays_with_a_regime(self):
+        years = pd.Index([2027, 2028], name="year")
+        noi = pd.Series([300_000.0, 400_000.0], index=years)
+        out = property_fcfe(
+            noi,
+            0.0,
+            0.0,
+            0.0,
+            tax=PersonalIncomeTax(),
+            operating_expenses=pd.Series([100_000.0, 100_000.0], index=years),
+        )
+        assert list(out.index) == [2027, 2028]
+        assert out[2028] == pytest.approx(400_000 - 0.13 * 500_000)
+        arr = property_fcff(
+            np.array([100.0, 200.0]), 0.0, 0.0, tax=FlatTax(np.array([[0.1], [0.2]]))
+        )
+        assert arr.shape == (2, 2)
+        assert arr[1, 1] == pytest.approx(160.0)
+
+    def test_invalid_regime_input_follows_the_policy(self):
+        with pytest.raises(ValueError, match="revenue"):
+            property_fcfe(
+                -500.0,
+                0.0,
+                0.0,
+                0.0,
+                tax=SimplifiedIncomeTax(),
+                operating_expenses=100.0,
+            )
+        with iv.config_context(invalid="nan"):
+            out = property_fcff(100.0, 0.0, 0.0, tax=FlatTax(np.array([0.2, 1.5])))
+        assert out[0] == pytest.approx(80.0)
+        assert np.isnan(out[1])
 
     def test_interest_coverage(self):
         # p. 1026 (Russian ed.): coverage of a property with depreciation
@@ -2001,3 +2112,128 @@ class TestComparableBacktest:
         with iv.config_context(invalid="nan"):
             est = _backtest(rows).estimates
         assert est.loc[0, "estimate"] == 11_001
+
+
+class TestUnitPrice:
+    """``unit_price``: the median price scaled, or the median price per scaled area."""
+
+    comps = pd.DataFrame(
+        {
+            "price": [1.0e6, 1.6e6, 1.5e6, 3.0e6, 2.0e6],
+            "area": [10.0, 20.0, 12.0, 25.0, 16.0],
+        }
+    )
+
+    def test_median_ratio_is_the_median_price_per_square_metre_times_area(self):
+        res = rem.comparable_median_value(self.comps, 18.0, unit_price="median_ratio")
+        per_m2 = np.sort(self.comps["price"] / self.comps["area"])[2]
+        assert res.unit_price == "median_ratio"
+        assert res.median_unit_price == pytest.approx(per_m2)
+        assert res.value == pytest.approx(per_m2 * 18.0)
+
+    def test_the_default_is_unchanged(self):
+        default = rem.comparable_median_value(self.comps, 18.0)
+        explicit = rem.comparable_median_value(
+            self.comps, 18.0, unit_price="median_price"
+        )
+        assert default.unit_price == "median_price"
+        assert default.value == explicit.value
+        # median price 1.6e6 scaled from the median area 16 to 18
+        assert default.value == pytest.approx(1.6e6 * 18.0 / 16.0)
+
+    def test_the_two_rules_differ_when_price_and_area_vary(self):
+        a = rem.comparable_median_value(self.comps, 18.0)
+        b = rem.comparable_median_value(self.comps, 18.0, unit_price="median_ratio")
+        assert a.value != pytest.approx(b.value)
+
+    @pytest.mark.parametrize("beta", [0.0, 0.4, 1.0])
+    def test_they_agree_on_equal_areas(self, beta):
+        comps = self.comps.assign(area=14.0)
+        a = rem.comparable_median_value(comps, 20.0, area_elasticity=beta)
+        b = rem.comparable_median_value(
+            comps, 20.0, area_elasticity=beta, unit_price="median_ratio"
+        )
+        assert a.value == pytest.approx(b.value)
+        assert a.jackknife_shift == pytest.approx(b.jackknife_shift)
+
+    def test_they_agree_without_elasticity(self):
+        a = rem.comparable_median_value(self.comps, 18.0, area_elasticity=0.0)
+        b = rem.comparable_median_value(
+            self.comps, 18.0, area_elasticity=0.0, unit_price="median_ratio"
+        )
+        assert a.value == b.value == 1.6e6
+
+    def test_elasticity_scales_each_comparable(self):
+        beta = 0.5
+        res = rem.comparable_median_value(
+            self.comps, 18.0, area_elasticity=beta, unit_price="median_ratio"
+        )
+        scaled = np.sort(self.comps["price"] / self.comps["area"] ** beta)[2]
+        assert res.value == pytest.approx(scaled * 18.0**beta)
+
+    def test_jackknife_on_the_ratio(self):
+        res = rem.comparable_median_value(self.comps, 18.0, unit_price="median_ratio")
+        per_m2 = (self.comps["price"] / self.comps["area"]).to_numpy()
+        expected = []
+        for j in range(per_m2.size):
+            rest = np.sort(np.delete(per_m2, j))
+            expected.append(abs(rest[(rest.size - 1) // 2] / res.median_unit_price - 1))
+        assert_allclose(res.shifts.to_numpy(), expected)
+        assert res.jackknife_shift == pytest.approx(max(expected))
+
+    def test_weights_apply_to_the_ratio(self):
+        w = [0.0, 0.0, 0.0, 1.0, 0.0]
+        res = rem.comparable_median_value(
+            self.comps, 18.0, weights=w, unit_price="median_ratio"
+        )
+        assert res.value == pytest.approx(3.0e6 / 25.0 * 18.0)
+
+    def test_area_kind_in_kind_out(self):
+        area = pd.Series([10.0, 20.0], index=["a", "b"])
+        res = rem.comparable_median_value(self.comps, area, unit_price="median_ratio")
+        assert isinstance(res.value, pd.Series)
+        assert list(res.value.index) == ["a", "b"]
+        assert res.value["b"] == pytest.approx(2 * res.value["a"])
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda: rem.comparable_median_value(
+                TestUnitPrice.comps, 18.0, unit_price="mean"
+            ),
+            lambda: rem.adaptive_comparable_value(
+                _candidates([10.0] * 5), 14.0, initial_radius=500.0, unit_price="mean"
+            ),
+            lambda: _backtest([_listing(1.0, removed=True)], unit_price="mean"),
+        ],
+    )
+    def test_unknown_rule_is_rejected(self, call):
+        with pytest.raises(ValueError, match="unit_price"):
+            call()
+
+    def test_adaptive_passes_it_through(self):
+        cands = _candidates(
+            [10.0, 20.0, 30.0, 40.0, 50.0],
+            price=list(self.comps["price"]),
+            area=list(self.comps["area"]),
+        )
+        res = rem.adaptive_comparable_value(
+            cands, 18.0, initial_radius=500.0, unit_price="median_ratio"
+        )
+        direct = rem.comparable_median_value(
+            self.comps, 18.0, unit_price="median_ratio"
+        )
+        assert res.value == pytest.approx(direct.value)
+
+    def test_backtest_sale_per_square_metre(self):
+        # Three comparables at 100,000, 120,000 and 90,000 a square metre of
+        # different sizes: median 100,000 times the subject's 15 m2.
+        rows = [_listing(1_400_000, area=15.0, removed=True)] + [
+            _listing(p * s, area=s)
+            for p, s in ((100_000, 12.0), (120_000, 20.0), (90_000, 25.0))
+        ]
+        est = _backtest(rows, area_elasticity=1.0, unit_price="median_ratio").estimates
+        assert est.loc[0, "estimate"] == pytest.approx(1_500_000.0)
+        old = _backtest(rows, area_elasticity=1.0).estimates
+        # median price 2,250,000 scaled from the median area 20 to 15
+        assert old.loc[0, "estimate"] == pytest.approx(1_687_500.0)

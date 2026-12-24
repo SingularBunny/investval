@@ -90,7 +90,7 @@ Additions to the book
 
 Methods the book does not cover, added for checking and qualifying valuations: the IAAO
 ratio study, conformal prediction intervals, auction premia and win probabilities, and
-time on the market and the cost of vacancy.
+time on the market and the cost of vacancy, and owner taxes as a pluggable regime.
 
 .. autosummary::
    :toctree: generated
@@ -100,6 +100,7 @@ time on the market and the cost of vacancy.
    intervals
    auctions
    survival
+   tax
 
 Infrastructure
 ==============

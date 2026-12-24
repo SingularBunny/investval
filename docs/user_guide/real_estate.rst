@@ -349,6 +349,30 @@ it fell within the band markedly less often. Set it to the accuracy band
 of your own backtest. The shift is a sensitivity check, not a variance:
 the jackknife is known to estimate the variance of a median badly.
 
+``unit_price`` chooses how the comparables are combined. The default,
+``"median_price"``, scales the median price from the median area, as
+above. ``"median_ratio"`` adjusts each comparable first and takes the
+median of :math:`P_i / S_i^\beta`, the price per scaled area, times
+:math:`S^\beta` (with :math:`\beta = 1`, the median price per square
+metre times the area). The two agree when every area is the same or
+:math:`\beta = 0`; otherwise they can differ, and :func:`~investval.real_estate.comparable_backtest` with each rule
+shows which reproduces your market better:
+
+.. code-block:: python
+
+   >>> mixed = pd.DataFrame(
+   ...     {"price": [1.2e6, 2.4e6, 1.5e6, 2.0e6, 1.8e6],
+   ...      "area": [10.0, 14.0, 18.0, 22.0, 30.0]}
+   ... )
+   >>> scaled = comparable_median_value(mixed, 24.0)
+   >>> per_m2 = comparable_median_value(mixed, 24.0, unit_price="median_ratio")
+   >>> round(scaled.value), round(per_m2.median_unit_price), round(per_m2.value)
+   (2400000, 90909, 2181818)
+
+The median price of 1.8 million at the median area of 18 square metres
+gives 100,000 a square metre; the median of the five prices per square
+metre is 90,909, the price level of the 22 m\ :sup:`2` unit.
+
 Choosing the comparables: the building first, then a radius
 -----------------------------------------------------------
 
@@ -433,6 +457,26 @@ regressivity of neighbourhood estimates for sale prices but did not help
 measurably for rents. Turn it on only after a backtest of your own data
 shows it helps. Comparables from the subject's building are never
 weighted.
+
+.. warning::
+
+   Two refinements that look obvious did not improve the hit share in the
+   backtest of a market of parking spaces these functions were first built
+   for, and are deliberately not offered here:
+
+   * **comparables of the same sub-type only** (underground, multi-level or
+     surface parking): restricting the circle to the subject's sub-type did
+     not help for rents or for sales, the interval of the difference covered
+     zero in both, and a sub-type multiplier on the price did not help
+     either;
+   * **one value per building** in place of unstable medians: it lowered
+     the hit share.
+
+   Measure such a refinement with
+   :func:`~investval.real_estate.comparable_backtest` on your own
+   market before adopting it; the stability flag of
+   :func:`~investval.real_estate.comparable_median_value` is the safer way to
+   mark a shaky median.
 
 Testing the choice: a backtest in time order
 --------------------------------------------

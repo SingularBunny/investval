@@ -15,7 +15,8 @@ and appraisers lean on capitalization rates and comparable sales (ch. 26) [1]_.
 * **Cash flows** - :func:`effective_gross_income` (rent after vacancies and
   credit losses plus other income), :func:`property_fcff` (cash flow before
   debt payments) and :func:`property_fcfe` (cash flow to the equity
-  investor after interest).
+  investor after interest), taxed at one marginal rate or under a regime
+  of :mod:`investval.tax` (``tax=``) when the owner's tax is not a rate.
 * **Discounted cash flow value** - :func:`property_dcf`, with a terminal
   value from stable growth, from an exit capitalization rate or given.
 * **Capitalization rates** - :func:`capitalization_rate`,
@@ -84,6 +85,7 @@ from .base import BaseEstimator, RegressorMixin, check_is_fitted
 from .cost_of_capital import capm_cost_of_equity, lever_beta
 from .dcf import DCFResult, discount_cash_flows
 from .risk import FactorRegression
+from .tax import TaxRegime
 
 __all__ = [
     "AdaptiveComparableResult",
@@ -128,6 +130,47 @@ _PASS_THROUGH = ("reit", "mlp")
 
 def _tax_mask(t: Any) -> Any:
     return domain_check((t < 0.0) | (t > 1.0), "tax_rate must lie in [0, 1]")
+
+
+def _owner_tax(
+    noi: Any,
+    interest: Any,
+    dep: Any,
+    capex: Any,
+    tax_rate: Any,
+    tax: Any,
+    operating_expenses: Any,
+) -> tuple[Any, Any]:
+    """Tax of the year from a marginal rate or a regime, and its domain mask.
+
+    The marginal rate is :class:`~investval.tax.FlatTax` written out, so
+    that ``tax_rate=t`` and ``tax=FlatTax(t)`` give identical numbers.
+    """
+    if (tax_rate is None) == (tax is None):
+        raise ValueError("give exactly one of tax_rate and tax")
+    if tax is None:
+        (t,) = prepare(tax_rate)
+        return t * (noi - interest - dep), _tax_mask(t)
+    if not isinstance(tax, TaxRegime):
+        raise TypeError(
+            f"tax must be a TaxRegime of investval.tax; got {type(tax).__name__}"
+        )
+    if operating_expenses is None and tax.needs_revenue:
+        raise ValueError(
+            f"{type(tax).__name__} taxes revenue, not net operating income: "
+            "give operating_expenses (revenue = net_operating_income + "
+            "operating_expenses)"
+        )
+    (opex,) = prepare(0.0 if operating_expenses is None else operating_expenses)
+    noi, opex = align_pandas(noi, opex)
+    res = tax.breakdown(
+        noi + opex,
+        operating_expenses=opex,
+        interest_expense=interest,
+        depreciation=dep,
+        capex=capex,
+    )
+    return res.total, None
 
 
 def _nan_where(x: Any, flags: Any) -> Any:
@@ -440,7 +483,10 @@ def property_fcff(
     net_operating_income: FloatLike,
     depreciation: FloatLike,
     capex: FloatLike,
-    tax_rate: FloatLike,
+    tax_rate: FloatLike | None = None,
+    *,
+    tax: TaxRegime | None = None,
+    operating_expenses: FloatLike | None = None,
 ) -> Any:
     r"""Cash flow of a property before debt payments.
 
@@ -454,19 +500,36 @@ def property_fcff(
     capex : float, array_like or pandas object
         Capital maintenance and improvements (including improvements for
         new tenants).
-    tax_rate : float, array_like or pandas object
-        Marginal tax rate of the owner, in [0, 1] (zero for a REIT).
+    tax_rate : float, array_like or pandas object, optional
+        Marginal tax rate of the owner, in [0, 1] (zero for a REIT). Give
+        either this or ``tax``.
+    tax : TaxRegime, optional
+        A tax regime of :mod:`investval.tax` instead of one rate, for
+        owners whose tax is not a rate on income (a sole proprietor on a
+        simplified system, a progressive personal income tax). The tax
+        subtracted is the regime's
+        :attr:`~investval.tax.TaxBreakdownResult.total`; read the
+        components with :meth:`~investval.tax.TaxRegime.breakdown`.
+    operating_expenses : float, array_like or pandas object, optional
+        Operating expenses behind ``net_operating_income``, so that revenue
+        is their sum. Required with a regime that taxes revenue
+        (``tax.needs_revenue``); zero otherwise.
 
     Returns
     -------
     float, ndarray or pandas object
-        :math:`NOI - t (NOI - Dep) - CapEx`.
+        :math:`NOI - t (NOI - Dep) - CapEx`, or :math:`NOI - T - CapEx`
+        with the regime's tax :math:`T`.
 
     Raises
     ------
     ValueError
-        If ``tax_rate`` lies outside [0, 1] and the ``invalid`` option is
+        If not exactly one of ``tax_rate`` and ``tax`` is given, if
+        ``operating_expenses`` is missing for a regime on revenue, or if
+        ``tax_rate`` lies outside [0, 1] and the ``invalid`` option is
         ``"raise"``.
+    TypeError
+        If ``tax`` is not a :class:`~investval.tax.TaxRegime`.
 
     See Also
     --------
@@ -492,9 +555,9 @@ def property_fcff(
     >>> round(property_fcff(7_101_363.0, 2_000_000.0, 1_545_000.0, 0.38))
     3617845
     """
-    noi, dep, cap, t = prepare(net_operating_income, depreciation, capex, tax_rate)
-    mask = _tax_mask(t)
-    result = noi - t * (noi - dep) - cap
+    noi, dep, cap = prepare(net_operating_income, depreciation, capex)
+    taxes, mask = _owner_tax(noi, 0.0, dep, cap, tax_rate, tax, operating_expenses)
+    result = noi - taxes - cap
     return finalize(apply_mask(result, mask))
 
 
@@ -503,9 +566,11 @@ def property_fcfe(
     interest_expense: FloatLike,
     depreciation: FloatLike,
     capex: FloatLike,
-    tax_rate: FloatLike,
+    tax_rate: FloatLike | None = None,
     *,
     net_borrowing: FloatLike = 0.0,
+    tax: TaxRegime | None = None,
+    operating_expenses: FloatLike | None = None,
 ) -> Any:
     r"""Cash flow of a property to its equity investors.
 
@@ -520,23 +585,38 @@ def property_fcfe(
         Depreciation.
     capex : float, array_like or pandas object
         Capital maintenance and improvements.
-    tax_rate : float, array_like or pandas object
+    tax_rate : float, array_like or pandas object, optional
         Marginal tax rate of the owner, in [0, 1]. Losses are assumed to
-        save taxes elsewhere.
+        save taxes elsewhere. Give either this or ``tax``.
     net_borrowing : float, array_like or pandas object, default 0.0
         New debt less principal repaid (zero for an interest-only loan).
+    tax : TaxRegime, optional
+        A tax regime of :mod:`investval.tax` instead of one rate. The tax
+        subtracted is the regime's
+        :attr:`~investval.tax.TaxBreakdownResult.total` on the year's
+        revenue, operating expenses, interest, depreciation and capital
+        spending; each regime decides what it deducts.
+    operating_expenses : float, array_like or pandas object, optional
+        Operating expenses behind ``net_operating_income``, so that revenue
+        is their sum. Required with a regime that taxes revenue
+        (``tax.needs_revenue``); zero otherwise.
 
     Returns
     -------
     float, ndarray or pandas object
         :math:`(NOI - \text{interest} - Dep)(1 - t) + Dep - CapEx +
-        \text{net borrowing}`.
+        \text{net borrowing}`, or :math:`NOI - \text{interest} - T -
+        CapEx + \text{net borrowing}` with the regime's tax :math:`T`.
 
     Raises
     ------
     ValueError
-        If ``tax_rate`` lies outside [0, 1] and the ``invalid`` option is
+        If not exactly one of ``tax_rate`` and ``tax`` is given, if
+        ``operating_expenses`` is missing for a regime on revenue, or if
+        ``tax_rate`` lies outside [0, 1] and the ``invalid`` option is
         ``"raise"``.
+    TypeError
+        If ``tax`` is not a :class:`~investval.tax.TaxRegime`.
 
     See Also
     --------
@@ -565,16 +645,11 @@ def property_fcfe(
     >>> round(property_fcfe(7_101_363.0, 3_957_737.0, 2_000_000.0, 1_545_000.0, 0.38))
     1164048
     """
-    noi, i, dep, cap, t, nb = prepare(
-        net_operating_income,
-        interest_expense,
-        depreciation,
-        capex,
-        tax_rate,
-        net_borrowing,
+    noi, i, dep, cap, nb = prepare(
+        net_operating_income, interest_expense, depreciation, capex, net_borrowing
     )
-    mask = _tax_mask(t)
-    result = (noi - i - dep) * (1.0 - t) + dep - cap + nb
+    taxes, mask = _owner_tax(noi, i, dep, cap, tax_rate, tax, operating_expenses)
+    result = noi - i - taxes - cap + nb
     return finalize(apply_mask(result, mask))
 
 
@@ -1345,14 +1420,22 @@ class ComparableMedianResult(Result):
     Attributes
     ----------
     value : float, ndarray or pandas object
-        :math:`\tilde P \, (S / \tilde S)^\beta`: the median price scaled
-        from the median area to the property's area.
+        The value of the property: :math:`\tilde P \, (S / \tilde S)^\beta`
+        under ``unit_price="median_price"``, :math:`\widetilde{P/S^\beta}\,
+        S^\beta` under ``"median_ratio"``.
     median_price : float
         Weighted median price of the comparables, :math:`\tilde P`.
     median_area : float
         Weighted median area of the comparables, :math:`\tilde S`.
     area_elasticity : float
         The elasticity :math:`\beta` used.
+    unit_price : str
+        How the comparables were combined: ``"median_price"`` or
+        ``"median_ratio"``.
+    median_unit_price : float
+        Weighted median of :math:`P_i / S_i^\beta`, the price per scaled
+        area; the value is this times :math:`S^\beta` under
+        ``"median_ratio"``. Reported under both rules.
     jackknife_shift : float
         Largest relative change of the value when one comparable is
         dropped; ``nan`` with fewer than two comparables. It does not
@@ -1370,6 +1453,8 @@ class ComparableMedianResult(Result):
     median_price: float
     median_area: float
     area_elasticity: float
+    unit_price: str
+    median_unit_price: float
     jackknife_shift: float
     stable: bool
     shifts: pd.Series
@@ -1382,6 +1467,7 @@ def comparable_median_value(
     area_elasticity: float = 1.0,
     weights: Any = None,
     max_shift: float = 0.20,
+    unit_price: str = "median_price",
 ) -> ComparableMedianResult:
     r"""Value a property from the median comparable, and test that the median is stable.
 
@@ -1427,6 +1513,17 @@ def comparable_median_value(
         spaces counted an estimate as accurate, was fixed before the test,
         and estimates beyond it fell inside the band markedly less often.
         Set it to the accuracy band of your own backtest.
+    unit_price : {"median_price", "median_ratio"}, default "median_price"
+        How to combine the comparables. ``"median_price"`` scales the
+        median price from the median area,
+        :math:`V = \tilde P\,(S/\tilde S)^\beta`. ``"median_ratio"``
+        takes the median of each comparable's price per scaled area,
+        :math:`V = \operatorname{med}(P_i / S_i^\beta)\, S^\beta` (with
+        :math:`\beta = 1` the median price per unit of area times the area).
+        The two agree when :math:`\beta = 0` or all areas are equal; when
+        price and area vary together the second keeps each comparable's own
+        price level per unit of area. Which is more accurate is an empirical
+        question: compare them with :func:`comparable_backtest`.
 
     Returns
     -------
@@ -1458,8 +1555,9 @@ def comparable_median_value(
     the cumulative weight of the sorted comparables reaches half the total.
     It is always an observed price; with equal weights and an even number
     of comparables it is the lower of the two middle prices, not their
-    average. The medians of price and of area are taken separately, so the
-    value scales the typical comparable rather than adjusting each one.
+    average. Under ``"median_price"`` the medians of price and of area are
+    taken separately, so the value scales the typical comparable rather
+    than adjusting each one; ``"median_ratio"`` adjusts each one first.
 
     The jackknife is known to estimate the variance of a median badly [2]_;
     the shift here is not a variance but a sensitivity check, the
@@ -1492,6 +1590,12 @@ def comparable_median_value(
     >>> res = comparable_median_value(comps, 21.0, area_elasticity=0.4)
     >>> round(res.value), round(res.jackknife_shift, 3), res.stable
     (1293687, 0.818, False)
+
+    The median price per square metre times the area instead:
+
+    >>> per_m2 = comparable_median_value(comps, 21.0, unit_price="median_ratio")
+    >>> round(per_m2.median_unit_price), round(per_m2.value)
+    (78571, 1650000)
     """
     if not isinstance(comparables, pd.DataFrame):
         raise TypeError(
@@ -1502,6 +1606,7 @@ def comparable_median_value(
             raise ValueError(f"comparables needs a {column!r} column")
     if not np.isscalar(area_elasticity) or not np.isscalar(max_shift):
         raise TypeError("area_elasticity and max_shift must be numbers")
+    check_option(unit_price, "unit_price", ("median_price", "median_ratio"))
     price = comparables["price"].to_numpy(dtype=np.float64, na_value=np.nan)
     comp_area = comparables["area"].to_numpy(dtype=np.float64, na_value=np.nan)
     if weights is None:
@@ -1530,23 +1635,37 @@ def comparable_median_value(
     price, comp_area, w = price[keep], comp_area[keep], w[keep]
     labels = comparables.index[keep]
     beta = float(area_elasticity)
+    per_scaled_area = price / comp_area**beta
+    by_ratio = unit_price == "median_ratio"
 
-    def _medians(rows: np.ndarray) -> tuple[float, float]:
+    def _value(rows: np.ndarray, s: Any) -> Any:
+        # The value at area s from the comparables in rows; the old
+        # median-price arithmetic is kept so that its results do not move.
+        if by_ratio:
+            return _lower_weighted_median(per_scaled_area[rows], w[rows]) * s**beta
         return (
-            _lower_weighted_median(price[rows], w[rows]),
-            _lower_weighted_median(comp_area[rows], w[rows]),
+            _lower_weighted_median(price[rows], w[rows])
+            * (s / _lower_weighted_median(comp_area[rows], w[rows])) ** beta
         )
 
     everything = np.ones(price.size, dtype=bool)
-    median_price, median_area = _medians(everything)
+    median_price = _lower_weighted_median(price, w)
+    median_area = _lower_weighted_median(comp_area, w)
+    median_unit_price = _lower_weighted_median(per_scaled_area, w)
     shift_values = np.full(price.size, np.nan)
     for j in range(price.size):
         rest = everything.copy()
         rest[j] = False
         if rest.any() and w[rest].sum() > 0.0:
-            # V_-j / V for any area S: the medians without comparable j.
-            price_j, area_j = _medians(rest)
-            ratio = price_j / median_price * (median_area / area_j) ** beta
+            # V_-j / V, the same for any area S.
+            ratio = (
+                _value(rest, 1.0) / median_unit_price
+                if by_ratio
+                else _lower_weighted_median(price[rest], w[rest])
+                / median_price
+                * (median_area / _lower_weighted_median(comp_area[rest], w[rest]))
+                ** beta
+            )
             shift_values[j] = abs(ratio - 1.0)
     shifts = pd.Series(shift_values, index=labels, name="shift")
     largest = (
@@ -1559,12 +1678,14 @@ def comparable_median_value(
     a = prepare(area)[0]
     area_mask = domain_check(a <= 0.0, "area must be positive")
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        value = median_price * (a / median_area) ** beta
+        value = _value(everything, a)
     return ComparableMedianResult(
         value=finalize(apply_mask(value, area_mask)),
         median_price=median_price,
         median_area=median_area,
         area_elasticity=beta,
+        unit_price=unit_price,
+        median_unit_price=median_unit_price,
         jackknife_shift=largest,
         stable=stable,
         shifts=shifts,
@@ -1982,6 +2103,7 @@ def adaptive_comparable_value(
     distance_weighting: bool = False,
     bandwidth_ratio: float = 0.5,
     max_shift: float = 0.20,
+    unit_price: str = "median_price",
 ) -> AdaptiveComparableResult:
     r"""Value a property from comparables chosen by building, then by an expanding radius.
 
@@ -2027,6 +2149,8 @@ def adaptive_comparable_value(
         any test and not fitted.
     max_shift : float, default 0.20
         Stability threshold of :func:`comparable_median_value`.
+    unit_price : {"median_price", "median_ratio"}, default "median_price"
+        How the comparables are combined; see :func:`comparable_median_value`.
 
     Returns
     -------
@@ -2076,6 +2200,7 @@ def adaptive_comparable_value(
     >>> res.value, res.basis, res.n_comparables
     (1300000.0, 'same_building', 3)
     """
+    check_option(unit_price, "unit_price", ("median_price", "median_ratio"))
     _check_frame(candidates, "candidates", ["price"])
     if not np.isscalar(area_elasticity) or isinstance(area_elasticity, (str, bool)):
         raise TypeError("area_elasticity must be a number")
@@ -2138,6 +2263,7 @@ def adaptive_comparable_value(
         area_elasticity=beta,
         weights=weights,
         max_shift=max_shift,
+        unit_price=unit_price,
     )
     value = median.value
     if not needs_area:
@@ -2220,6 +2346,7 @@ def comparable_backtest(
     bandwidth_ratio: float = 0.5,
     max_shift: float = 0.20,
     tolerance: float = 0.20,
+    unit_price: str = "median_price",
 ) -> ComparableBacktestResult:
     r"""Backtest comparable valuation in time order: value each removed listing from those live with it.
 
@@ -2266,7 +2393,7 @@ def comparable_backtest(
         number, a cadastral number); ``None`` skips the same-building step.
     min_same_building, radius_multiplier, min_comparables, max_radius
         The search, as in :func:`select_comparables`.
-    area_elasticity, distance_weighting, bandwidth_ratio, max_shift
+    area_elasticity, distance_weighting, bandwidth_ratio, max_shift, unit_price
         The valuation, as in :func:`adaptive_comparable_value`.
     area_tolerance : float, optional
         Use as comparables only listings whose area is within this share
@@ -2349,6 +2476,7 @@ def comparable_backtest(
     >>> float(res.hit_share["same_building"])
     0.0
     """
+    check_option(unit_price, "unit_price", ("median_price", "median_ratio"))
     if not isinstance(listings, pd.DataFrame):
         raise TypeError(
             f"listings must be a pandas DataFrame; got {type(listings).__name__}"
@@ -2454,6 +2582,7 @@ def comparable_backtest(
             distance_weighting=distance_weighting,
             bandwidth_ratio=bandwidth_ratio,
             max_shift=max_shift,
+            unit_price=unit_price,
         )
         if res.n_comparables == 0:
             unvalued += 1

@@ -21,7 +21,7 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
-Current development version: `0.2.0.dev4`.
+Current development version: `0.2.0.dev5`.
 
 ### Added
 
@@ -59,11 +59,23 @@ Current development version: `0.2.0.dev4`.
   currency or in gold, price by price).
 - `growth.empirical_bayes_shrinkage`: Fay–Herriot, Prasad–Rao and James–Stein shrinkage of
   group estimates toward the pooled mean; reproduces Efron and Morris's baseball example.
+- `investval.tax` (an addition to the book): a tax regime interface (`TaxRegime`,
+  `TaxBreakdownResult` with the effective rate, `FlatTax`) and Russian owner regimes in
+  `investval.tax.russia` — simplified tax system on revenue (6 %) and on revenue less expenses
+  (15 %, with the 1 % minimum tax), the personal income tax scale, property tax on the
+  cadastral value and a sole proprietor's insurance contributions; defaults for tax year 2026.
+- `unit_price="median_ratio"` in `real_estate.comparable_median_value`,
+  `adaptive_comparable_value` and `comparable_backtest`: the median price per scaled area
+  times the subject's scaled area, beside the default `"median_price"` (unchanged).
+  `ComparableMedianResult` gains `unit_price` and `median_unit_price`.
 
 ### Changed
 
 - `ComparablePropertyResult` gains the fields `value_size_adjusted`, `price_per_scaled_area`
   and `area_elasticity`.
+- `real_estate.property_fcff` and `property_fcfe` accept `tax=` (a `TaxRegime`) and
+  `operating_expenses=`; `tax_rate` is now optional, and exactly one of the two must be given.
+  Calls that pass `tax_rate` work as before.
 
 ## [0.1.0] — 2026-12-24
 
