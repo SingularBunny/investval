@@ -19,7 +19,7 @@ exercises whose answers the book does not print, so the results below are
 computed, not quoted. Company figures such as Microsoft's share prices are
 the book's historical data, mostly for 1989-1998, not current data.
 investval's test suite cites the pages of the Russian translation
-(«Инвестиционная оценка», Альпина Паблишер, 2025); the slips of that
+(*Investitsionnaya otsenka*, Alpina Publisher, 2025); the slips of that
 translation which investval corrects are listed at the end of the page.
 
 For equity, the chapter measures risk as the spread of actual returns
@@ -722,8 +722,8 @@ References
 ==========
 
 - A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012), ch. 4,
-  "Basics of risk"; Russian translation «Инвестиционная оценка» (Альпина
-  Паблишер, 2025), pp. 101-140.
+  "Basics of risk"; Russian translation *Investitsionnaya otsenka* (Alpina
+  Publisher, 2025), pp. 101-140.
 - E. F. Fama and K. R. French, "The cross-section of expected stock
   returns", *Journal of Finance* 47(2), 1992, pp. 427-465.
 - N.-F. Chen, R. Roll and S. A. Ross, "Economic forces and the stock

@@ -10,7 +10,7 @@ chapter 6 of A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
 as the book's (illustrations 6.1 and 6.2, end-of-chapter problem 14, the
 runs example) use its numbers; the others are made up or simulated.
 investval's own tests cite the page numbers of the book's Russian
-translation («Инвестиционная оценка», Альпина Паблишер, 2025).
+translation (*Investitsionnaya otsenka*, Alpina Publisher, 2025).
 
 Why a valuation analyst cares: if markets are efficient, the market price
 is the best available estimate of value and a valuation can only explain

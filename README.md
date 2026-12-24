@@ -12,12 +12,10 @@ and the book's special cases, from banks and young firms to acquisitions and rea
 It is meant for analysts, students and developers who value companies in Python. The
 documentation explains the methods, so the book is a companion rather than a prerequisite.
 
-[Русская версия](README.ru.md)
-
 ## How the book is referenced
 
-The library was built and tested against the Russian translation («Инвестиционная оценка»,
-11th Russian edition, Альпина Паблишер, 2025), which follows the English chapters one to one.
+The library was built and tested against the Russian translation (*Investitsionnaya otsenka*,
+11th Russian edition, Alpina Publisher, 2025), which follows the English chapters one to one.
 Docstrings cite the chapter and section; tests and the documentation also cite the page of the
 Russian edition. The book's worked examples are called *illustrations* and numbered by chapter
 (illustration 13.1 is the first example of chapter 13); 566 tests recompute them from the

@@ -139,7 +139,7 @@ __all__ = [
 _RESTRICTED_STOCK_SOURCE = (
     "A. Damodaran, Investment Valuation, 3rd ed. (Wiley, 2012), ch. 24, "
     "'Empirical evidence and current practice' (p. 936 of the Russian ed., "
-    "Альпина Паблишер, 2025); studies: Maher (1976), Moroney (1973), "
+    "Alpina Publisher, 2025); studies: Maher (1976), Moroney (1973), "
     "Silber (1991)"
 )
 

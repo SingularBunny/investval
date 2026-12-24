@@ -317,7 +317,7 @@ Tests
   ``tests/test_dcf_ddm.py``).
 * **Book examples.** Reproduce the worked illustrations of the chapter with
   ``@pytest.mark.book`` and a comment citing the illustration number and the
-  page of the Russian edition (Альпина Паблишер, 2025). Feed the book's own
+  page of the Russian edition (Alpina Publisher, 2025). Feed the book's own
   rounded intermediate inputs. Tolerance: half a unit of the last digit the
   book prints (``abs=0.005`` for a value printed as ``$57.46``). When the
   book rounds intermediate results so that this fails, loosen to at most

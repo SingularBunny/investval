@@ -301,5 +301,5 @@ References
 ==========
 
 A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012), ch. 10 "From
-earnings to cash flows" (Russian edition: «Инвестиционная оценка»,
-Альпина Паблишер, 2025, pp. 361-388).
+earnings to cash flows" (Russian edition: *Investitsionnaya otsenka*,
+Alpina Publisher, 2025, pp. 361-388).

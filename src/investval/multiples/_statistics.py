@@ -839,7 +839,7 @@ def market_multiple_statistics() -> pd.DataFrame:
     ]
     frame[numeric] = frame[numeric].astype(np.float64)
     frame.attrs["source"] = (
-        f"{_BOOK}, ch. 18-20 (pages of the Russian edition, Альпина Паблишер, 2025); "
+        f"{_BOOK}, ch. 18-20 (pages of the Russian edition, Alpina Publisher, 2025); "
         "underlying data: Value Line, Capital IQ, Damodaran Online"
     )
     frame.attrs["as_of"] = "January 2011"
@@ -914,7 +914,7 @@ def price_of_growth_us() -> pd.DataFrame:
     ).set_index("year")
     frame["implied_equity_risk_premium"] = frame["implied_equity_risk_premium"] / 100.0
     frame.attrs["source"] = (
-        f"{_BOOK}, ch. 18, p. 672 of the Russian edition (Альпина Паблишер, 2025)"
+        f"{_BOOK}, ch. 18, p. 672 of the Russian edition (Alpina Publisher, 2025)"
     )
     frame.attrs["as_of"] = "January 2000 - January 2011"
     return frame

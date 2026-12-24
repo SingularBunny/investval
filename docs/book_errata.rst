@@ -24,8 +24,8 @@ reader who checks a result against the book knows which number to trust:
     or the published source. investval follows the version that the
     example (or the source) supports and says so in the docstring.
 
-Page numbers refer to the Russian edition («Инвестиционная оценка»,
-Альпина Паблишер, 2025), which the project used. Many of the slips may be
+Page numbers refer to the Russian edition (*Investitsionnaya otsenka*,
+Alpina Publisher, 2025), which the project used. Many of the slips may be
 the translation's; the English original was not checked. Each entry is
 covered by a test that cites the page.
 

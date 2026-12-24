@@ -33,7 +33,7 @@ Each function returns a frozen result with the recommendation and its
 ``reasons``: one sentence per rule that fired, citing the figure, table or
 page. Recommended investval functions are given as public paths (for
 example ``"investval.dcf.fcff_two_stage"``). Page numbers are those of the
-Russian edition (Альпина Паблишер, 2025); figure and table numbers are the
+Russian edition (Alpina Publisher, 2025); figure and table numbers are the
 same in the original.
 
 References

@@ -5,8 +5,7 @@ Map of the book: chapters to modules
 ====================================
 
 Where to find each chapter of *Investment Valuation* (3rd ed., 2012) in
-investval. Page numbers refer to the Russian edition («Инвестиционная
-оценка», Альпина Паблишер, 2025); chapter numbers are the same in both
+investval. Page numbers refer to the Russian edition (*Investitsionnaya otsenka*, Alpina Publisher, 2025); chapter numbers are the same in both
 editions.
 
 .. list-table::

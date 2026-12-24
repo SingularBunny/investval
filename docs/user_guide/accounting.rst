@@ -442,5 +442,5 @@ References
 
 A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012), ch. 3
 "Understanding financial statements" and ch. 9 "Measuring earnings"
-(Russian edition: «Инвестиционная оценка», Альпина Паблишер, 2025,
+(Russian edition: *Investitsionnaya otsenka*, Alpina Publisher, 2025,
 pp. 55-100 and 333-360).

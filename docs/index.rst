@@ -12,9 +12,8 @@ models, relative valuation with multiples, option pricing and real options,
 and the special cases of the book, from banks to start-ups and real estate.
 The library is in alpha: the interface may change before version 1.0.
 
-It was built and tested against the Russian translation («Инвестиционная
-оценка. Инструменты и методы оценки любых активов», 11th Russian edition,
-Альпина Паблишер, 2025), whose chapters match the English ones; the documentation cites its pages,
+It was built and tested against the Russian translation (*Investitsionnaya otsenka. Instrumenty i metody otsenki lyubykh aktivov*, 11th Russian edition,
+Alpina Publisher, 2025), whose chapters match the English ones; the documentation cites its pages,
 and :doc:`glossary` maps the names in the code to its terms. The book's
 worked examples are called *illustrations* and numbered by chapter
 (illustration 13.1 is the first example of chapter 13).

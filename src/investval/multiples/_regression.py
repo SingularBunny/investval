@@ -569,7 +569,7 @@ _BOOK = "A. Damodaran, Investment Valuation, 3rd ed. (Wiley, 2012)"
 # in the library's units: rates, margins, ratios and growth as decimals.
 # t-statistics carry the sign of their coefficient (the book prints them
 # unsigned); None where the book prints none. Pages are those of the
-# Russian edition (Альпина Паблишер, 2025).
+# Russian edition (Alpina Publisher, 2025).
 _PUBLISHED: dict[str, dict[str, Any]] = {
     "pe_beverages_2001": {
         "multiple": "pe",
@@ -1363,7 +1363,7 @@ def published_regressions() -> pd.DataFrame:
         )
     frame = pd.DataFrame(rows).set_index("name")
     frame.attrs["source"] = (
-        f"{_BOOK}, ch. 17-20 (pages of the Russian edition, Альпина Паблишер, 2025)"
+        f"{_BOOK}, ch. 17-20 (pages of the Russian edition, Alpina Publisher, 2025)"
     )
     return frame
 

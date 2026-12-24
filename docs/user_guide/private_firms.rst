@@ -650,7 +650,7 @@ firm: it values what they want to become, not what they are.
 Differences from the printed book
 =================================
 
-The Russian edition (Альпина Паблишер, 2025) prints a few numbers that its
+The Russian edition (Alpina Publisher, 2025) prints a few numbers that its
 own inputs do not give; the functions reproduce the inputs.
 
 * Illustration 24.7: taxable income 300.38, taxes 120.15 and net income

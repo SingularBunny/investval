@@ -532,8 +532,8 @@ def exceedance_probability_power_law(
 
     Notes
     -----
-    The Russian translation of the book («Инвестиционная оценка», Альпина
-    Паблишер, 2025) prints the power law as :math:`Y = \alpha^k`; the
+    The Russian translation of the book (Investitsionnaya otsenka, Alpina
+    Publisher, 2025) prints the power law as :math:`Y = \alpha^k`; the
     variable is missing: the relationship is :math:`Y = \alpha X^k`.
 
     References
@@ -1342,8 +1342,8 @@ def fama_french_expected_return(
         Book value of equity over market value of equity; positive.
     intercept : float, default 0.0177
         Monthly intercept, 1.77 % (Fama and French 1992, US stocks 1963-1990,
-        as printed in ch. 4; p. 124 of the Russian translation, Альпина
-        Паблишер, 2025).
+        as printed in ch. 4; p. 124 of the Russian translation, Alpina
+        Publisher, 2025).
     size_coefficient : float, default -0.0011
         Coefficient of :math:`\ln(\text{market value})`, -0.11 % per month
         (same source).
@@ -1849,8 +1849,8 @@ def credit_ratios(
     Notes
     -----
     Funds from operations are net income plus depreciation (table 4.2).
-    The Russian translation of the book («Инвестиционная оценка», Альпина
-    Паблишер, 2025) defines free operating cash flow / debt as funds from
+    The Russian translation of the book (Investitsionnaya otsenka, Alpina
+    Publisher, 2025) defines free operating cash flow / debt as funds from
     operations / debt and translates S&P's *discretionary* cash flow as
     "discounted cash flow"; this function follows S&P's definitions: free
     operating cash flow is funds from operations minus capital expenditures

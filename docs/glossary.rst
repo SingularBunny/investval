@@ -5,7 +5,7 @@ Glossary: code names and book terms
 ===================================
 
 The code uses English names; the Russian translation of the book
-(«Инвестиционная оценка», Альпина Паблишер, 2025) has its own established
+(*Investitsionnaya otsenka*, Alpina Publisher, 2025) has its own established
 terms. This table maps one to the other so that a reader of the
 translation can find the function behind a term, and back. Russian terms
 are quoted as they appear in the translation.

@@ -20,7 +20,7 @@ sources: the US Treasury bond rate is 3.29 % on January 1, 2011 in the
 implied premium example and 3.5 % in the other early-2011 examples, for
 instance; each example keeps its own number. Table numbers
 are the book's; the tests of investval cite the pages of the Russian
-translation (Альпина Паблишер, 2025).
+translation (Alpina Publisher, 2025).
 
 The chapter's reference tables are DataFrames in :mod:`investval.datasets`
 whose ``attrs["source"]`` and
