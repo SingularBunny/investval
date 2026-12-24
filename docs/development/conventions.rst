@@ -60,6 +60,12 @@ Use the helpers of :mod:`investval._validation`:
     inputs that do not go through them. A label mismatch that is a
     structural error, such as portfolio weights against a covariance
     matrix, raises instead.
+``align_periods(reference, other, names)``
+    For per-period inputs of a projection (growth, payout ratios, cash
+    flows, discount rates by year): reorders a Series to the periods of the
+    reference Series and raises ``ValueError`` when the two cover different
+    periods. No union of labels here: a year missing from one input is a
+    mistake, not a missing value. Lists and arrays are paired by position.
 ``wrap_like(result_array, *inputs)``
     Re-attaches the labels of a pandas input when the computation had to go
     through raw arrays (``np.where``, loops, ``np.asarray``).
