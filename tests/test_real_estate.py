@@ -804,3 +804,553 @@ def test_one_invalid_value_blanks_only_its_column():
 def test_correlation_table_is_not_positive_semidefinite():
     # As printed, table 26.2 has a negative eigenvalue (see the docstring).
     assert np.linalg.eigvalsh(asset_class_correlations().to_numpy()).min() < 0.0
+
+
+# ---------------------------------------------------------------------------
+# Reservation price and break-even appreciation (an addition to the book)
+# ---------------------------------------------------------------------------
+# Synthetic property: 10,000 a year of cash flow after expenses and taxes.
+INCOME = 10_000.0
+
+
+def _holding_flows(price, base_cash_flow, appreciation, n_years, income_growth):
+    """Cash flows of buying at ``price``, holding ``n_years`` and reselling."""
+    years = np.arange(1, n_years + 1)
+    flows = base_cash_flow * (1.0 + income_growth) ** years
+    flows[-1] += price * (1.0 + appreciation) ** n_years
+    return np.concatenate([[-price], flows])
+
+
+class TestReservationPrice:
+    @given(
+        r=st.floats(0.01, 0.30),
+        spread=st.floats(0.005, 0.30),
+        income_growth=st.floats(-0.05, 0.10),
+        n=st.integers(1, 30),
+        income=st.floats(1.0, 1e6),
+    )
+    def test_irr_at_reservation_price_equals_required_return(
+        self, r, spread, income_growth, n, income
+    ):
+        g = r - spread
+        price = rem.reservation_price(income, r, g, n, income_growth=income_growth)
+        flows = _holding_flows(price, income, g, n, income_growth)
+        assert iv.tvm.irr(flows) == pytest.approx(r, abs=1e-7)
+        assert iv.tvm.npv(r, flows) == pytest.approx(0.0, abs=1e-6 * price)
+
+    @given(
+        r=st.floats(0.01, 0.30),
+        spread=st.floats(0.005, 0.30),
+        income_growth=st.floats(-0.05, 0.10),
+        n=st.integers(1, 30),
+    )
+    def test_breakeven_appreciation_inverts_reservation_price(
+        self, r, spread, income_growth, n
+    ):
+        g = r - spread
+        price = rem.reservation_price(INCOME, r, g, n, income_growth=income_growth)
+        res = rem.breakeven_appreciation(
+            price, INCOME, r, n, income_growth=income_growth
+        )
+        assert res.appreciation == pytest.approx(g, abs=1e-9)
+        assert res.income_covers is False
+
+    @given(r=st.floats(0.01, 0.30), n=st.integers(1, 40))
+    def test_flat_price_and_income_give_the_perpetuity(self, r, n):
+        # Buy at P, earn A, resell at P: the yield is A / P whatever the
+        # horizon.
+        assert rem.reservation_price(INCOME, r, 0.0, n) == pytest.approx(INCOME / r)
+
+    @given(r=st.floats(0.02, 0.30), spread=st.floats(0.01, 0.2), n=st.integers(1, 40))
+    def test_price_and_income_growing_alike_give_the_gordon_value(self, r, spread, n):
+        g = r - spread
+        price = rem.reservation_price(INCOME, r, g, n, income_growth=g)
+        assert price == pytest.approx(
+            growing_perpetuity_present_value(INCOME * (1.0 + g), r, g), rel=1e-9
+        )
+
+    def test_known_value(self):
+        # 10,000 a year, 10 % required, 3 % appreciation, 10 years:
+        # P = 10,000 a(10 %, 10) / (1 - (1.03 / 1.10)^10).
+        annuity = (1.0 - 1.10**-10) / 0.10
+        expected = INCOME * annuity / (1.0 - (1.03 / 1.10) ** 10)
+        assert rem.reservation_price(INCOME, 0.10, 0.03, 10) == pytest.approx(expected)
+        assert isinstance(rem.reservation_price(INCOME, 0.10, 0.03, 10), float)
+
+    def test_above_the_reservation_price_appreciation_must_be_faster(self):
+        price = rem.reservation_price(INCOME, 0.12, 0.05, 5)
+        at = rem.breakeven_appreciation(price, INCOME, 0.12, 5)
+        dearer = rem.breakeven_appreciation(1.2 * price, INCOME, 0.12, 5)
+        assert dearer.appreciation > at.appreciation
+
+    def test_more_demanding_investor_pays_less(self):
+        # Investment value depends on the investor's required return.
+        assert rem.reservation_price(INCOME, 0.10, 0.05, 5) > rem.reservation_price(
+            INCOME, 0.20, 0.05, 5
+        )
+
+    def test_faith_in_appreciation_raises_the_price(self):
+        assert rem.reservation_price(INCOME, 0.12, 0.08, 5) > rem.reservation_price(
+            INCOME, 0.12, 0.0, 5
+        )
+
+    def test_income_after_taxes_gives_a_lower_price(self):
+        before = rem.reservation_price(INCOME, 0.12, 0.05, 5)
+        after = rem.reservation_price(0.94 * INCOME, 0.12, 0.05, 5)
+        assert after == pytest.approx(0.94 * before)
+
+    def test_income_growth_raises_the_price(self):
+        assert rem.reservation_price(
+            INCOME, 0.12, 0.05, 5, income_growth=0.07
+        ) > rem.reservation_price(INCOME, 0.12, 0.05, 5)
+
+    def test_continuous_where_required_return_equals_income_growth(self):
+        at = rem.reservation_price(INCOME, 0.12, 0.05, 5, income_growth=0.12)
+        near = rem.reservation_price(INCOME, 0.12, 0.05, 5, income_growth=0.12 - 1e-9)
+        assert at == pytest.approx(near, rel=1e-7)
+        # Income growing at the required return is worth n A today.
+        assert at == pytest.approx(5 * INCOME / (1.0 - (1.05 / 1.12) ** 5))
+
+    def test_appreciation_close_to_required_return_keeps_precision(self):
+        r, g, n = 0.10, 0.10 - 1e-12, 5
+        price = rem.reservation_price(INCOME, r, g, n)
+        # 1 - k^n is about n (r - g) / (1 + r) here; no cut-off applies.
+        expected = INCOME * (1.0 - 1.1**-5) / 0.10 / (n * 1e-12 / 1.1)
+        assert price == pytest.approx(expected, rel=1e-3)
+
+    def test_series_keeps_labels(self):
+        rates = pd.Series([0.08, 0.10, 0.12], index=["low", "mid", "high"])
+        out = rem.reservation_price(INCOME, rates, 0.03, 10)
+        assert isinstance(out, pd.Series)
+        assert list(out.index) == ["low", "mid", "high"]
+        assert out["mid"] == pytest.approx(
+            rem.reservation_price(INCOME, 0.10, 0.03, 10)
+        )
+
+    def test_arrays_broadcast(self):
+        rates = np.array([0.08, 0.10, 0.12])[:, None]
+        growth = np.array([0.0, 0.02])
+        out = rem.reservation_price(INCOME, rates, growth, 10)
+        assert out.shape == (3, 2)
+        assert out[1, 0] == pytest.approx(INCOME / 0.10)
+
+    @pytest.mark.parametrize("growth", [0.10, 0.15])
+    def test_appreciation_not_below_required_return_is_invalid(self, growth):
+        # The model would say "buy at any price": a flag that the growth
+        # assumption is unrealistic, not a number to act on.
+        with pytest.raises(ValueError, match="appreciation must be below"):
+            rem.reservation_price(INCOME, 0.10, growth, 5)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            assert np.isnan(rem.reservation_price(INCOME, 0.10, growth, 5))
+        with iv.config_context(invalid="nan"):
+            out = rem.reservation_price(INCOME, 0.10, np.array([0.05, growth]), 5)
+        assert np.isfinite(out[0]) and np.isnan(out[1])
+
+    @pytest.mark.parametrize(
+        ("args", "match"),
+        [
+            ((-1.0, 0.12, 0.05, 5), "base_cash_flow"),
+            ((INCOME, 0.12, 0.05, 0), "n_years"),
+            ((INCOME, -1.5, 0.05, 5), "discount_rate"),
+            ((INCOME, 0.12, -1.5, 5), "appreciation"),
+        ],
+    )
+    def test_invalid_inputs(self, args, match):
+        with pytest.raises(ValueError, match=match):
+            rem.reservation_price(*args)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as caught,
+        ):
+            assert np.isnan(rem.reservation_price(*args))
+        assert len(caught) == 1
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(rem.reservation_price(*args))
+
+    def test_invalid_income_growth(self):
+        with pytest.raises(ValueError, match="income_growth"):
+            rem.reservation_price(INCOME, 0.12, 0.05, 5, income_growth=-1.0)
+
+
+class TestBreakevenAppreciation:
+    def test_result_fields(self):
+        price = 200_000.0
+        res = rem.breakeven_appreciation(price, INCOME, 0.12, 5)
+        assert isinstance(res, rem.BreakevenAppreciationResult)
+        pv = INCOME * (1.0 - 1.12**-5) / 0.12
+        assert res.pv_cash_flows == pytest.approx(pv)
+        assert res.breakeven_resale_value == pytest.approx((price - pv) * 1.12**5)
+        assert res.breakeven_resale_value == pytest.approx(
+            price * (1.0 + res.appreciation) ** 5
+        )
+        assert 0.0 < res.appreciation < 0.12
+        assert res.income_covers is False
+
+    def test_dearer_purchase_needs_faster_appreciation(self):
+        cheap = rem.breakeven_appreciation(150_000.0, INCOME, 0.12, 5)
+        dear = rem.breakeven_appreciation(300_000.0, INCOME, 0.12, 5)
+        assert cheap.appreciation < dear.appreciation
+
+    def test_without_income_the_price_must_grow_at_the_required_return(self):
+        res = rem.breakeven_appreciation(200_000.0, 0.0, 0.12, 5)
+        assert res.appreciation == pytest.approx(0.12, abs=1e-12)
+
+    def test_income_growth_lowers_the_breakeven(self):
+        flat = rem.breakeven_appreciation(200_000.0, INCOME, 0.12, 5)
+        growing = rem.breakeven_appreciation(
+            200_000.0, INCOME, 0.12, 5, income_growth=0.07
+        )
+        assert growing.appreciation < flat.appreciation
+
+    def test_equal_required_return_and_income_growth(self):
+        res = rem.breakeven_appreciation(200_000.0, INCOME, 0.12, 5, income_growth=0.12)
+        assert res.pv_cash_flows == pytest.approx(5 * INCOME)
+        assert np.isfinite(res.appreciation)
+
+    def test_income_covers_differs_from_no_answer(self):
+        # Generous income earns the required return with no appreciation at
+        # all: "no growth needed", not "cannot compute".
+        covered = rem.breakeven_appreciation(1_000_000.0, 500_000.0, 0.10, 5)
+        assert covered.income_covers is True
+        assert np.isnan(covered.appreciation)
+        assert covered.breakeven_resale_value < 0.0
+        # An unusable price gives no answer at all under the nan policy.
+        with iv.config_context(invalid="nan"):
+            missing = rem.breakeven_appreciation(0.0, INCOME, 0.10, 5)
+        assert missing.income_covers is False
+        assert np.isnan(missing.appreciation)
+
+    def test_series_keeps_labels(self):
+        prices = pd.Series([150_000.0, 300_000.0, 1e6], index=["a", "b", "c"])
+        # 100,000 a year is worth 360,478 over five years at 12 %.
+        res = rem.breakeven_appreciation(prices, 100_000.0, 0.12, 5)
+        assert isinstance(res.appreciation, pd.Series)
+        assert list(res.appreciation.index) == ["a", "b", "c"]
+        assert res.income_covers.dtype == bool
+        assert res.income_covers.tolist() == [True, True, False]
+        assert res.appreciation.isna().tolist() == [True, True, False]
+        assert list(res.breakeven_resale_value.index) == ["a", "b", "c"]
+
+    def test_arrays_broadcast(self):
+        prices = np.array([150_000.0, 300_000.0])[:, None]
+        rates = np.array([0.08, 0.10, 0.12])
+        res = rem.breakeven_appreciation(prices, INCOME, rates, 5)
+        assert res.appreciation.shape == (2, 3)
+        assert res.income_covers.shape == (2, 3)
+        assert np.all(np.diff(res.appreciation, axis=0) > 0)
+
+    @pytest.mark.parametrize(
+        ("args", "match"),
+        [
+            ((0.0, INCOME, 0.12, 5), "price"),
+            ((-5.0, INCOME, 0.12, 5), "price"),
+            ((200_000.0, -1.0, 0.12, 5), "base_cash_flow"),
+            ((200_000.0, INCOME, 0.12, 0), "n_years"),
+            ((200_000.0, INCOME, -1.0, 5), "discount_rate"),
+        ],
+    )
+    def test_invalid_inputs(self, args, match):
+        with pytest.raises(ValueError, match=match):
+            rem.breakeven_appreciation(*args)
+        with (
+            iv.config_context(invalid="warn"),
+            pytest.warns(InvalidInputWarning) as caught,
+        ):
+            res = rem.breakeven_appreciation(*args)
+        assert len(caught) == 1
+        assert np.isnan(res.appreciation) and res.income_covers is False
+        with iv.config_context(invalid="nan"):
+            assert np.isnan(rem.breakeven_appreciation(*args).appreciation)
+
+
+# ---------------------------------------------------------------------------
+# Price-to-area elasticity (an addition to the book)
+# ---------------------------------------------------------------------------
+def _power_law_market(beta, areas=range(8, 30), copies=12, scale=1_000_000.0):
+    area = np.repeat(np.asarray(list(areas), dtype=float), copies)
+    return scale * (area / 10.0) ** beta, area
+
+
+class TestPriceAreaElasticity:
+    @given(beta=st.floats(0.0, 1.5), scale=st.floats(1.0, 1e7))
+    def test_recovers_a_power_law(self, beta, scale):
+        price, area = _power_law_market(beta, scale=scale)
+        res = rem.price_area_elasticity(price, area)
+        assert res.elasticity == pytest.approx(beta, abs=1e-9)
+        assert res.r2 == pytest.approx(1.0) or beta == pytest.approx(0.0, abs=1e-9)
+
+    def test_result_fields_match_an_ols_fit(self):
+        rng = np.random.default_rng(0)
+        area = rng.uniform(10.0, 30.0, 300)
+        price = 50_000.0 * area**0.5 * np.exp(rng.normal(0.0, 0.1, 300))
+        res = rem.price_area_elasticity(price, area)
+        assert isinstance(res, rem.PriceAreaElasticityResult)
+        slope, intercept = np.polyfit(np.log(area), np.log(price), 1)
+        assert res.elasticity == pytest.approx(slope)
+        assert res.intercept == pytest.approx(intercept)
+        assert res.n_observations == 300
+        assert 0.0 < res.standard_error < 0.1
+        assert abs(res.elasticity - 0.5) < 3 * res.standard_error
+
+    def test_listings_priced_per_unit_of_area_pull_the_slope_up(self):
+        # Prices set at one rate per unit of area (elasticity 1) mixed into a
+        # market where price grows more slowly than area (0.4): the mixture
+        # overstates the elasticity, so such listings must be removed first.
+        market_price, market_area = _power_law_market(0.4)
+        listed_area = market_area.copy()
+        listed_price = 50_000.0 * listed_area
+        clean = rem.price_area_elasticity(market_price, market_area)
+        mixed = rem.price_area_elasticity(
+            np.concatenate([market_price, listed_price]),
+            np.concatenate([market_area, listed_area]),
+        )
+        assert clean.elasticity == pytest.approx(0.4)
+        assert mixed.elasticity > clean.elasticity
+
+    def test_missing_values_are_dropped(self):
+        price, area = _power_law_market(0.4)
+        price[0], area[1] = np.nan, np.nan
+        res = rem.price_area_elasticity(price, area)
+        assert res.n_observations == price.size - 2
+        assert res.elasticity == pytest.approx(0.4)
+
+    def test_series_align_on_labels(self):
+        price, area = _power_law_market(0.4)
+        labels = [f"l{i}" for i in range(price.size)]
+        p = pd.Series(price, index=labels)
+        a = pd.Series(area, index=labels).iloc[::-1]
+        assert rem.price_area_elasticity(p, a).elasticity == pytest.approx(0.4)
+
+    def test_thin_sample_is_refused(self):
+        with pytest.raises(ValueError, match="at least 3"):
+            rem.price_area_elasticity([], [])
+        with pytest.raises(ValueError, match="at least 3"):
+            rem.price_area_elasticity([2.0e6, 2.5e6], [14.0, 21.0])
+        with pytest.raises(ValueError, match="different areas"):
+            rem.price_area_elasticity([1.0, 2.0, 3.0], [5.0, 5.0, 5.0])
+        with pytest.raises(ValueError, match="same length"):
+            rem.price_area_elasticity([1.0, 2.0, 3.0], [5.0, 6.0])
+
+    def test_non_positive_values_are_invalid(self):
+        price, area = _power_law_market(0.4)
+        price[0] = 0.0
+        with pytest.raises(ValueError, match="price and area must be positive"):
+            rem.price_area_elasticity(price, area)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            res = rem.price_area_elasticity(price, area)
+        assert res.n_observations == price.size - 1
+        with iv.config_context(invalid="nan"):
+            assert rem.price_area_elasticity(price, area).elasticity == pytest.approx(
+                0.4
+            )
+
+
+class TestSizeAdjustedComparables:
+    def test_unit_elasticity_reproduces_the_price_per_area(self):
+        res = comparable_property_value(COMPARABLES, SQFT, area_elasticity=1.0)
+        assert res.value_size_adjusted == pytest.approx(res.value_from_area)
+        assert res.price_per_scaled_area == pytest.approx(res.price_per_area)
+        assert res.area_elasticity == 1.0
+
+    def test_zero_elasticity_is_the_average_price(self):
+        res = comparable_property_value(COMPARABLES, SQFT, area_elasticity=0.0)
+        assert res.value_size_adjusted == pytest.approx(COMPARABLES["price"].mean())
+
+    def test_each_comparable_is_scaled_to_the_subject(self):
+        beta = 0.4
+        res = comparable_property_value(COMPARABLES, SQFT, area_elasticity=beta)
+        adjusted = COMPARABLES["price"] * (SQFT / COMPARABLES["area"]) ** beta
+        assert res.value_size_adjusted == pytest.approx(adjusted.mean())
+        assert_allclose(
+            res.comparables["price_per_scaled_area"],
+            COMPARABLES["price"] / COMPARABLES["area"] ** beta,
+        )
+
+    def test_no_size_bias_where_price_follows_the_power_law(self):
+        # Comparables on a power law with elasticity 0.4: the size-adjusted
+        # value hits the law for a subject of any size, the price per unit of
+        # area overvalues large subjects and undervalues small ones.
+        area = np.array([10.0, 14.0, 20.0, 28.0])
+        comps = pd.DataFrame({"price": 1e6 * (area / 10.0) ** 0.4, "area": area})
+        subject = np.array([8.0, 40.0])
+        res = comparable_property_value(comps, subject, area_elasticity=0.4)
+        assert_allclose(res.value_size_adjusted, 1e6 * (subject / 10.0) ** 0.4)
+        truth = 1e6 * (subject / 10.0) ** 0.4
+        assert res.value_from_area[0] < truth[0]
+        assert res.value_from_area[1] > truth[1]
+
+    def test_without_elasticity_the_fields_are_empty(self):
+        res = comparable_property_value(COMPARABLES, SQFT)
+        assert np.isnan(res.value_size_adjusted)
+        assert np.isnan(res.price_per_scaled_area)
+        assert res.area_elasticity is None
+        assert "price_per_scaled_area" not in res.comparables.columns
+
+    def test_series_subject_keeps_labels(self):
+        subject = pd.Series([300_000.0, 600_000.0], index=["small", "large"])
+        res = comparable_property_value(COMPARABLES, subject, area_elasticity=0.4)
+        assert list(res.value_size_adjusted.index) == ["small", "large"]
+
+    def test_missing_elasticity_propagates(self):
+        res = comparable_property_value(COMPARABLES, SQFT, area_elasticity=np.nan)
+        assert np.isnan(res.value_size_adjusted)
+        assert np.isfinite(res.value_from_area)
+        with pytest.raises(TypeError, match="area_elasticity"):
+            comparable_property_value(COMPARABLES, SQFT, area_elasticity=[0.4, 0.5])
+
+    def test_invalid_comparable_area_blanks_the_size_adjusted_value(self):
+        bad = SMALL_COMPS.assign(area=[0.0, 20.0, 30.0])
+        with iv.config_context(invalid="nan"):
+            res = comparable_property_value(bad, 5.0, area_elasticity=0.5)
+        assert np.isnan(res.value_size_adjusted)
+        assert np.isnan(res.comparables["price_per_scaled_area"].iloc[0])
+
+
+# ---------------------------------------------------------------------------
+# Median of comparables and its jackknife stability (an addition to the book)
+# ---------------------------------------------------------------------------
+TWO_LEVELS = pd.DataFrame(
+    {
+        "price": [1.0e6, 1.05e6, 1.1e6, 2.0e6, 2.1e6, 2.2e6],
+        "area": [14.0, 14.0, 14.0, 14.0, 14.0, 14.0],
+    },
+    index=list("abcdef"),
+)
+
+
+class TestComparableMedianValue:
+    def test_median_comparable_scaled_to_the_subject(self):
+        # 2,100,000 for a median comparable of 14 square metres, scaled to
+        # 21 with an elasticity of 0.4: 2,100,000 (21 / 14)^0.4.
+        comps = pd.DataFrame(
+            {"price": [1.9e6, 2.1e6, 2.3e6], "area": [12.0, 14.0, 16.0]}
+        )
+        res = rem.comparable_median_value(comps, 21.0, area_elasticity=0.4)
+        assert isinstance(res, rem.ComparableMedianResult)
+        assert res.median_price == 2.1e6
+        assert res.median_area == 14.0
+        assert res.value == pytest.approx(2_100_000.0 * (21.0 / 14.0) ** 0.4)
+
+    def test_zero_elasticity_is_the_median_price(self):
+        res = rem.comparable_median_value(TWO_LEVELS, 30.0, area_elasticity=0.0)
+        assert res.value == res.median_price
+
+    def test_lower_median_is_an_observed_price(self):
+        comps = pd.DataFrame({"price": [1.0, 2.0, 3.0, 4.0], "area": [1.0] * 4})
+        res = rem.comparable_median_value(comps, 1.0)
+        assert res.median_price == 2.0
+
+    def test_weighted_median(self):
+        comps = pd.DataFrame({"price": [1.0, 2.0, 3.0], "area": [1.0] * 3})
+        res = rem.comparable_median_value(comps, 1.0, weights=[0.1, 0.1, 0.9])
+        assert res.median_price == 3.0
+        # Equal weights give the unweighted lower median.
+        equal = rem.comparable_median_value(comps, 1.0, weights=[2.0, 2.0, 2.0])
+        assert equal.median_price == 2.0
+
+    def test_two_price_levels_make_the_median_unstable(self):
+        # Three comparables at about 1 million and three at about 2: dropping
+        # one moves the median from one group to the other.
+        res = rem.comparable_median_value(TWO_LEVELS, 14.0)
+        assert res.median_price == 1.1e6
+        assert res.jackknife_shift == pytest.approx(2.0 / 1.1 - 1.0)
+        assert res.stable is False
+        assert res.shifts.idxmax() in {"a", "b", "c"}
+        assert list(res.shifts.index) == list("abcdef")
+
+    def test_one_price_level_is_stable(self):
+        comps = pd.DataFrame(
+            {"price": [1.0e6, 1.02e6, 1.04e6, 1.06e6, 1.08e6], "area": [14.0] * 5}
+        )
+        res = rem.comparable_median_value(comps, 14.0)
+        # Dropping 1.04 million or a price above it leaves 1.02 million.
+        assert res.jackknife_shift == pytest.approx(1.0 - 1.02 / 1.04)
+        assert res.stable is True
+
+    def test_threshold_is_a_parameter(self):
+        res = rem.comparable_median_value(TWO_LEVELS, 14.0, max_shift=1.0)
+        assert res.stable is True
+
+    @given(
+        prices=st.lists(st.floats(1.0, 1e6), min_size=2, max_size=12),
+        beta=st.floats(0.0, 1.0),
+        subject=st.floats(1.0, 100.0),
+    )
+    def test_shift_is_the_largest_leave_one_out_change(self, prices, beta, subject):
+        rng = np.random.default_rng(len(prices))
+        comps = pd.DataFrame(
+            {"price": prices, "area": rng.uniform(5.0, 50.0, len(prices))}
+        )
+        res = rem.comparable_median_value(comps, subject, area_elasticity=beta)
+        loo = [
+            rem.comparable_median_value(
+                comps.drop(index=j), subject, area_elasticity=beta
+            ).value
+            for j in comps.index
+        ]
+        expected = np.abs(np.asarray(loo) / res.value - 1.0)
+        assert_allclose(res.shifts, expected, rtol=1e-12, atol=1e-15)
+        assert res.jackknife_shift == pytest.approx(expected.max())
+        # The shift does not depend on the size of the subject.
+        other = rem.comparable_median_value(comps, 2 * subject, area_elasticity=beta)
+        assert other.jackknife_shift == pytest.approx(res.jackknife_shift)
+
+    def test_vectorised_subject(self):
+        res = rem.comparable_median_value(TWO_LEVELS, np.array([7.0, 14.0, 28.0]))
+        assert_allclose(res.value, [0.55e6, 1.1e6, 2.2e6])
+        assert isinstance(res.jackknife_shift, float)
+
+    def test_series_subject_keeps_labels(self):
+        subject = pd.Series([7.0, 28.0], index=["s", "l"])
+        res = rem.comparable_median_value(TWO_LEVELS, subject)
+        assert list(res.value.index) == ["s", "l"]
+
+    def test_single_comparable_has_no_shift(self):
+        res = rem.comparable_median_value(TWO_LEVELS.iloc[:1], 14.0)
+        assert res.value == 1.0e6
+        assert np.isnan(res.jackknife_shift)
+        assert res.stable is False
+
+    def test_missing_rows_are_dropped(self):
+        comps = TWO_LEVELS.assign(price=[np.nan, *TWO_LEVELS["price"].iloc[1:]])
+        res = rem.comparable_median_value(comps, 14.0)
+        assert list(res.shifts.index) == list("bcdef")
+
+    def test_structural_errors(self):
+        with pytest.raises(TypeError, match="DataFrame"):
+            rem.comparable_median_value([[1.0, 2.0]], 14.0)
+        with pytest.raises(ValueError, match="price"):
+            rem.comparable_median_value(pd.DataFrame({"area": [1.0]}), 14.0)
+        with pytest.raises(ValueError, match="weights"):
+            rem.comparable_median_value(TWO_LEVELS, 14.0, weights=[1.0, 2.0])
+        with pytest.raises(ValueError, match="no comparable"):
+            rem.comparable_median_value(TWO_LEVELS.iloc[:0], 14.0)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"area": -1.0}, "area must be positive"),
+            ({"max_shift": -0.1}, "max_shift must be non-negative"),
+            ({"weights": [1.0, 1.0, -1.0, 1.0, 1.0, 1.0]}, "weights"),
+        ],
+    )
+    def test_invalid_inputs(self, kwargs, match):
+        args = {"area": 14.0, **kwargs}
+        area = args.pop("area")
+        with pytest.raises(ValueError, match=match):
+            rem.comparable_median_value(TWO_LEVELS, area, **args)
+        with iv.config_context(invalid="warn"), pytest.warns(InvalidInputWarning):
+            rem.comparable_median_value(TWO_LEVELS, area, **args)
+
+    def test_non_positive_comparable_price_is_invalid(self):
+        bad = TWO_LEVELS.assign(price=[0.0, *TWO_LEVELS["price"].iloc[1:]])
+        with pytest.raises(ValueError, match="comparables' price and area"):
+            rem.comparable_median_value(bad, 14.0)
+        with iv.config_context(invalid="nan"):
+            res = rem.comparable_median_value(bad, 14.0)
+        assert list(res.shifts.index) == list("bcdef")
+
+    def test_invalid_subject_area_blanks_only_its_value(self):
+        with iv.config_context(invalid="nan"):
+            res = rem.comparable_median_value(TWO_LEVELS, np.array([-1.0, 14.0]))
+        assert np.isnan(res.value[0]) and res.value[1] == 1.1e6

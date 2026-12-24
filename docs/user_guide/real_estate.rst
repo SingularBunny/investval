@@ -261,6 +261,94 @@ needed to trust it:
    >>> round(float(price), 2), round(float(price) * sqft / 1e6, 2)
    (179.46, 94.82)
 
+Size: the price-to-area elasticity
+----------------------------------
+
+*An addition to the book.* The price per square foot assumes that price
+is proportional to area. For small units - parking spaces, storage
+units, studio flats - it usually is not: a space twice as large sells for
+less than twice as much. Then dividing by area overvalues a property
+larger than its comparables and undervalues a smaller one, and comparing
+whole units errs the other way. The elasticity :math:`\beta`, the slope of
+log price on log area (the log-linear hedonic regression of S. Rosen,
+"Hedonic Prices and Implicit Markets", *Journal of Political Economy*,
+1974, https://doi.org/10.1086/260169), measures where the market lies
+between the two: 1 is price proportional to area, 0 is area that does not
+matter (:func:`investval.real_estate.price_area_elasticity`). Estimate it
+on many sales of one property type, not on a handful of comparables:
+
+.. code-block:: python
+
+   >>> import numpy as np
+   >>> from investval.real_estate import price_area_elasticity
+   >>> rng = np.random.default_rng(7)
+   >>> areas = rng.uniform(10.0, 30.0, 400)
+   >>> prices = 1.5e6 * (areas / 14.0) ** 0.4 * np.exp(rng.normal(0.0, 0.15, 400))
+   >>> fit = price_area_elasticity(prices, areas)
+   >>> round(fit.elasticity, 2), round(fit.standard_error, 2)
+   (0.4, 0.02)
+
+``area_elasticity`` of :func:`investval.real_estate.comparable_property_value`
+then scales each comparable's price to the subject's area,
+:math:`P_i (S / S_i)^\beta`, before averaging. With :math:`\beta = 1` it is
+the price per square foot; with 0.4 a 24 m² space compared with spaces of
+12-20 m² is worth a quarter less than the price per square metre says:
+
+.. code-block:: python
+
+   >>> spaces = pd.DataFrame(
+   ...     {"price": [1.9e6, 2.0e6, 2.1e6, 2.2e6, 2.3e6],
+   ...      "area": [12.0, 13.0, 14.0, 16.0, 20.0]}
+   ... )
+   >>> res = comparable_property_value(spaces, 24.0, area_elasticity=0.4)
+   >>> round(res.value_from_area), round(res.value_size_adjusted)
+   (3430462, 2545914)
+
+Two pitfalls. Listings priced mechanically at one rate per unit of area
+(a developer's whole building, a public auction) have an elasticity of 1
+and pull the estimate up: remove them before estimating. And an estimate
+below 0 or above 1 points at a mixed sample (several property types, or
+data errors) rather than a market fact.
+
+The median comparable and its stability
+---------------------------------------
+
+*An addition to the book.* With asking prices and other noisy samples the
+median of the comparables resists outliers better than their average.
+:func:`investval.real_estate.comparable_median_value` scales the
+(optionally weighted) median price from the median area to the subject's:
+:math:`\tilde P (S / \tilde S)^\beta`. The median has its own failure: when
+the comparables form two groups at different price levels, it sits at the
+edge of one group and jumps to the other when a single comparable is
+dropped. The jackknife (B. Efron, *The Jackknife, the Bootstrap and Other
+Resampling Plans*, SIAM, 1982, https://doi.org/10.1137/1.9781611970319)
+measures it: the value is recomputed with each comparable left out, and
+the largest relative change is ``jackknife_shift``:
+
+.. code-block:: python
+
+   >>> from investval.real_estate import comparable_median_value
+   >>> res = comparable_median_value(spaces, 24.0, area_elasticity=0.4)
+   >>> round(res.value), round(res.jackknife_shift, 3), res.stable
+   (2605269, 0.019, True)
+   >>> two_groups = pd.DataFrame(
+   ...     {"price": [1.0e6, 1.05e6, 1.1e6, 2.0e6, 2.1e6, 2.2e6], "area": [14.0] * 6}
+   ... )
+   >>> shaky = comparable_median_value(two_groups, 14.0)
+   >>> shaky.value, round(shaky.jackknife_shift, 3), shaky.stable
+   (1100000.0, 0.818, False)
+
+Dropping one of the cheap spaces moves the median from 1.1 to 2.0
+million: the value rests on the boundary between two groups, and
+``shaky.shifts`` names the comparables it depends on. A value is
+``stable`` when the shift does not exceed ``max_shift``. Its default,
+0.20, is the maintainers' choice rather than a standard: it equals the
+:math:`\pm 20\,\%` band a backtest of such estimates used to count an
+estimate as accurate, it was fixed before the test, and estimates beyond
+it fell within the band markedly less often. Set it to the accuracy band
+of your own backtest. The shift is a sensitivity check, not a variance:
+the jackknife is known to estimate the variance of a median badly.
+
 Undeveloped land
 ================
 
@@ -271,6 +359,79 @@ and a 2 % tax (:func:`investval.real_estate.land_breakeven_appreciation`,
 :func:`investval.real_estate.land_holding_npv`). Land can also be valued as
 an option to develop it (ch. 28, :mod:`investval.options`): when land prices
 are volatile, buying can pay even when expected appreciation falls short.
+
+The most to pay: reservation price and break-even appreciation
+==============================================================
+
+*An addition to the book.* A buyer at an auction needs one number: the
+highest price at which the purchase still earns the return they require.
+Buy at :math:`P`, receive the cash flow :math:`A` (after expenses and
+taxes, growing at :math:`g_A`) for :math:`n` years, resell at
+:math:`P (1 + g)^n`; the price at which this earns exactly :math:`r` is
+
+.. math::
+
+   P = \frac{A \, a(r, n, g_A)}{1 - \left(\frac{1 + g}{1 + r}\right)^n},
+   \qquad a(r, n, g_A) = \sum_{t=1}^{n} \left(\frac{1 + g_A}{1 + r}\right)^t .
+
+It is the book's discounted cash flow value (ch. 26) with the resale
+value tied to the price paid. The International Valuation Standards call
+it *investment value* or *worth* (IVS 104, "Bases of Value",
+https://www.ivsc.org/standards/): the value to a particular investor, which
+depends on their required return and beliefs about growth, not a market
+value. Two buyers have two reservation prices, and the difference between
+worth and price is the reason to trade.
+
+A property bringing 10,000 a year, held ten years by an investor who
+requires 10 % and expects prices to rise 3 % a year
+(:func:`investval.real_estate.reservation_price`):
+
+.. code-block:: python
+
+   >>> from investval import tvm
+   >>> from investval.real_estate import breakeven_appreciation, reservation_price
+   >>> price = reservation_price(10_000.0, 0.10, 0.03, 10)
+   >>> round(price)
+   127517
+   >>> flows = [-price] + [10_000.0] * 9 + [10_000.0 + price * 1.03**10]
+   >>> round(tvm.irr(flows), 6)
+   0.1
+
+At that price the internal rate of return is exactly the required 10 %;
+paying more earns less. With no appreciation the price is the perpetuity
+:math:`A / r` = 100,000 whatever the horizon, and income and price growing
+at the same rate give the growing perpetuity :math:`A (1 + g) / (r - g)`.
+
+The inverse question needs no forecast at all: at a given price, how fast
+must the price rise for the purchase to earn :math:`r`
+(:func:`investval.real_estate.breakeven_appreciation`)? Bought at 150,000,
+the same property needs 4.35 % a year:
+
+.. code-block:: python
+
+   >>> res = breakeven_appreciation(150_000.0, 10_000.0, 0.10, 10)
+   >>> round(res.appreciation, 4), res.income_covers
+   (0.0435, False)
+   >>> round(res.breakeven_resale_value)
+   229687
+
+Read it as a threshold: buy if you believe prices will rise faster. When
+the income alone earns the required return, ``income_covers`` is True and
+``appreciation`` is ``nan`` - no growth is needed, which is a different
+answer from invalid inputs (``nan`` with ``income_covers`` False).
+
+Pitfalls:
+
+* use the cash flow after expenses, maintenance and taxes; income before
+  taxes promises a return that will not be earned;
+* appreciation at or above the required return makes any price
+  acceptable, so the function refuses it (``ValueError``, or ``nan`` with
+  ``iv.set_config(invalid="nan")``): the growth assumption, not the
+  arithmetic, is at fault;
+* ``income_growth`` defaults to zero, which errs on the side of paying
+  less;
+* the horizon is a parameter with no default: a flip lasts months, a hold
+  decades.
 
 Real estate businesses
 ======================

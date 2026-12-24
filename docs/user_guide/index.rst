@@ -75,3 +75,10 @@ order.
    :caption: Putting it together
 
    model_selection
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Additions to the book
+
+   ratio_study
+   intervals

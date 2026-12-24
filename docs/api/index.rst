@@ -85,6 +85,19 @@ Chapters 31-33.
    enhancement
    probabilistic
 
+Additions to the book
+=====================
+
+Methods the book does not cover, added for checking and qualifying valuations: the IAAO
+ratio study and conformal prediction intervals.
+
+.. autosummary::
+   :toctree: generated
+   :recursive:
+
+   ratio_study
+   intervals
+
 Infrastructure
 ==============
 

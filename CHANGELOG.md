@@ -17,6 +17,26 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
+### Added
+
+- `investval.ratio_study` (an addition to the book): the IAAO ratio study — median, mean and
+  weighted mean ratio with the median's confidence interval, COD, PRD, PRB with its interval,
+  shares within ±10 % and ±20 %, acceptance verdicts, PRB against an independent value
+  measure with a cluster bootstrap, and a regression-to-the-mean check (`vertical_bias`).
+- `investval.intervals` (an addition to the book): split, Mondrian and normalized conformal
+  intervals on ln(actual / estimate), the Winkler interval score, coverage by group and
+  `ConformalRegressor`.
+- `real_estate.reservation_price` and `real_estate.breakeven_appreciation`: the highest price
+  that earns a required return with resale at the end, and the price growth a given price needs.
+- `real_estate.price_area_elasticity`, the `area_elasticity` option of
+  `comparable_property_value`, and `real_estate.comparable_median_value` with a jackknife
+  stability check of the median of comparables.
+
+### Changed
+
+- `ComparablePropertyResult` gains the fields `value_size_adjusted`, `price_per_scaled_area`
+  and `area_elasticity`.
+
 ## [0.1.0] — 2026-12-24
 
 First public release: the methods of all 34 chapters of *Investment Valuation* (3rd ed.,

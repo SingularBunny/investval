@@ -24,8 +24,18 @@ and appraisers lean on capitalization rates and comparable sales (ch. 26) [1]_.
   square foot, occupancy adjustment, price over operating income or gross
   income) and :class:`HedonicPriceRegression` (price per square foot
   regressed on the characteristics of the properties).
+* **Size and stability of comparables** (additions to the book) -
+  :func:`price_area_elasticity` (slope of log price on log area, after
+  Rosen's hedonic regression), used by the ``area_elasticity`` option of
+  :func:`comparable_property_value`; :func:`comparable_median_value` (the
+  median comparable scaled to the property's area, with the jackknife
+  shift of Efron's leave-one-out resampling as a stability check).
 * **Undeveloped land** - :func:`land_breakeven_appreciation` and
   :func:`land_holding_npv`.
+* **Reservation price** (an addition to the book) - :func:`reservation_price`,
+  the highest price that earns an investor's required return with a resale
+  at the end (the investment value of IVS 104), and
+  :func:`breakeven_appreciation`, the price growth a given price needs.
 * **Real estate businesses** - :func:`real_estate_tax_rate` (REITs and
   master limited partnerships pay no entity tax).
 * **Reference tables** - :func:`asset_class_returns` (table 26.1) and
@@ -66,25 +76,32 @@ from .dcf import DCFResult, discount_cash_flows
 from .risk import FactorRegression
 
 __all__ = [
+    "BreakevenAppreciationResult",
+    "ComparableMedianResult",
     "ComparablePropertyResult",
     "HedonicPriceRegression",
+    "PriceAreaElasticityResult",
     "PropertyCostOfCapitalResult",
     "PropertyDCFResult",
     "asset_class_correlations",
     "asset_class_returns",
+    "breakeven_appreciation",
     "capitalization_rate",
+    "comparable_median_value",
     "comparable_property_value",
     "direct_capitalization_value",
     "effective_gross_income",
     "implied_capitalization_rate",
     "land_breakeven_appreciation",
     "land_holding_npv",
+    "price_area_elasticity",
     "property_cost_of_capital",
     "property_dcf",
     "property_fcfe",
     "property_fcff",
     "property_interest_coverage",
     "real_estate_tax_rate",
+    "reservation_price",
 ]
 
 
@@ -900,7 +917,7 @@ def direct_capitalization_value(
 
 @dataclass(frozen=True, repr=False)
 class ComparablePropertyResult(Result):
-    """Outcome of :func:`comparable_property_value`.
+    r"""Outcome of :func:`comparable_property_value`.
 
     Attributes
     ----------
@@ -915,6 +932,10 @@ class ComparablePropertyResult(Result):
     value_from_gross_income : float, ndarray or pandas object
         Gross income times the average gross income multiplier; ``nan``
         without gross income data.
+    value_size_adjusted : float, ndarray or pandas object
+        Average of the comparables' prices, each scaled to the property's
+        area with the price-to-area elasticity: :math:`\overline{P_i
+        (S / S_i)^\beta}`; ``nan`` without ``area_elasticity``.
     price_per_area : float
         Average price per unit of area of the comparables.
     mean_occupancy : float
@@ -925,20 +946,30 @@ class ComparablePropertyResult(Result):
     price_to_gross_income : float
         Average price over gross income (the gross income multiplier), over
         the comparables that report a positive gross income.
+    price_per_scaled_area : float
+        Average of :math:`P_i / S_i^\beta`, the price per unit of area
+        raised to the elasticity (the price per unit of area when
+        :math:`\beta = 1`); ``nan`` without ``area_elasticity``.
+    area_elasticity : float or None
+        The elasticity used, or None.
     comparables : pandas.DataFrame
         The comparables with the columns ``price_per_area``,
         ``price_to_income`` and ``price_to_gross_income`` added (``nan``
-        where the multiple is not meaningful or the data are missing).
+        where the multiple is not meaningful or the data are missing), and
+        ``price_per_scaled_area`` with ``area_elasticity``.
     """
 
     value_from_area: Any
     value_occupancy_adjusted: Any
     value_from_income: Any
     value_from_gross_income: Any
+    value_size_adjusted: Any
     price_per_area: float
     mean_occupancy: float
     price_to_income: float
     price_to_gross_income: float
+    price_per_scaled_area: float
+    area_elasticity: float | None
     comparables: pd.DataFrame
 
 
@@ -949,6 +980,7 @@ def comparable_property_value(
     occupancy: FloatLike | None = None,
     net_operating_income: FloatLike | None = None,
     gross_income: FloatLike | None = None,
+    area_elasticity: float | None = None,
 ) -> ComparablePropertyResult:
     r"""Value a property from the prices of comparable properties sold.
 
@@ -974,6 +1006,12 @@ def comparable_property_value(
     gross_income : float, array_like or pandas object, optional
         Gross income (rent before expenses, before debt payments) of the
         property, for the gross income multiplier value.
+    area_elasticity : float, optional
+        Elasticity :math:`\beta` of price with respect to area
+        (:func:`price_area_elasticity`), for the size-adjusted value: each
+        comparable's price is scaled to the property's area by
+        :math:`(S / S_i)^\beta` before averaging. An addition to the book.
+        ``nan`` propagates to the size-adjusted value.
 
     Returns
     -------
@@ -995,6 +1033,8 @@ def comparable_property_value(
     See Also
     --------
     HedonicPriceRegression : Control for several characteristics at once.
+    price_area_elasticity : Estimate the elasticity for ``area_elasticity``.
+    comparable_median_value : The median comparable and its stability.
 
     Notes
     -----
@@ -1012,6 +1052,14 @@ def comparable_property_value(
     comparables lose money, prefer the price per unit of area, or the
     aggregate multiple (total price over total income of all comparables),
     the book's remedy for that selection bias.
+
+    The price per unit of area assumes that price is proportional to area.
+    When it grows more slowly (an elasticity :math:`\beta < 1`, common for
+    small units such as parking spaces or studio flats), dividing by area
+    overvalues properties larger than their comparables and undervalues
+    smaller ones. The size-adjusted value scales each comparable by
+    :math:`(S / S_i)^\beta`: :math:`\beta = 1` gives ``value_from_area``,
+    :math:`\beta = 0` the average price.
 
     References
     ----------
@@ -1050,6 +1098,13 @@ def comparable_property_value(
     ...     round(res.value_occupancy_adjusted / 1e6, 3),
     ... )
     (111.807, 110.498)
+
+    With price rising a little more slowly than area (an elasticity of
+    0.9), each comparable is scaled to 528,357 square feet first:
+
+    >>> res = comparable_property_value(comps, 528_357, area_elasticity=0.9)
+    >>> round(res.value_size_adjusted / 1e6, 3)
+    112.495
     """
     if not isinstance(comparables, pd.DataFrame):
         raise TypeError(
@@ -1061,6 +1116,8 @@ def comparable_property_value(
     table = comparables.copy()
     price = table["price"].astype(float)
     comp_area = table["area"].astype(float)
+    if area_elasticity is not None and not np.isscalar(area_elasticity):
+        raise TypeError("area_elasticity must be a number")
     a, occ, noi, gross = prepare(area, occupancy, net_operating_income, gross_income)
     # Each mask blanks only the values computed from the input it checks:
     # the areas enter the values per unit of area, not the income values.
@@ -1096,16 +1153,404 @@ def comparable_property_value(
         value_occ = a * (occ / mean_occ) * per_area if occ is not None else np.nan * a
         value_income = noi * to_income if noi is not None else np.nan * a
         value_gross = gross * to_gross if gross is not None else np.nan * a
+        per_scaled = float("nan")
+        value_size = np.nan * a
+        if area_elasticity is not None:
+            beta = float(area_elasticity)
+            table["price_per_scaled_area"] = (price / comp_area**beta).where(
+                ~(comp_area <= 0.0)
+            )
+            if comparable_mask is None:
+                per_scaled = _mean(table["price_per_scaled_area"])
+            value_size = a**beta * per_scaled
     return ComparablePropertyResult(
         value_from_area=finalize(apply_mask(value_area, area_mask)),
         value_occupancy_adjusted=finalize(apply_mask(value_occ, area_mask)),
         value_from_income=finalize(value_income),
         value_from_gross_income=finalize(value_gross),
+        value_size_adjusted=finalize(apply_mask(value_size, area_mask)),
         price_per_area=per_area,
         mean_occupancy=float(mean_occ),
         price_to_income=to_income,
         price_to_gross_income=to_gross,
+        price_per_scaled_area=per_scaled,
+        area_elasticity=None if area_elasticity is None else float(area_elasticity),
         comparables=table,
+    )
+
+
+@dataclass(frozen=True, repr=False)
+class PriceAreaElasticityResult(Result):
+    r"""Outcome of :func:`price_area_elasticity`.
+
+    Attributes
+    ----------
+    elasticity : float
+        Slope :math:`\beta` of the log price on the log area: the
+        percentage change in price for a 1 % larger area.
+    standard_error : float
+        Standard error of the slope (ordinary least squares).
+    intercept : float
+        Intercept of the regression, the log price of a unit of area.
+    r2 : float
+        Share of the variance of the log price explained.
+    n_observations : int
+        Number of observations used (with a positive, finite price and
+        area).
+    """
+
+    elasticity: float
+    standard_error: float
+    intercept: float
+    r2: float
+    n_observations: int
+
+
+def price_area_elasticity(price: Any, area: Any) -> PriceAreaElasticityResult:
+    r"""Elasticity of price with respect to area: the slope of log price on log area.
+
+    Comparing properties by price per unit of area assumes that price is
+    proportional to area. Small units often break that rule: a parking
+    space twice as large does not sell for twice as much. The regression
+
+    .. math::
+
+        \ln P_i = \alpha + \beta \ln S_i + \varepsilon_i
+
+    measures by how much: :math:`\beta = 1` means price proportional to
+    area (compare per unit of area), :math:`\beta = 0` means area does not
+    matter (compare whole units), and markets fall in between. Pass the
+    estimate to ``area_elasticity`` of :func:`comparable_property_value`
+    or :func:`comparable_median_value`. An addition to the book: the
+    log-linear hedonic regression of Rosen [2]_ with area as the only
+    characteristic.
+
+    Parameters
+    ----------
+    price : array_like or pandas.Series of shape (n,)
+        Prices of properties of one type (sales or asking prices; rents
+        work the same way).
+    area : array_like or pandas.Series of shape (n,)
+        Their areas. Two Series are matched by label.
+
+    Returns
+    -------
+    PriceAreaElasticityResult
+        The elasticity, its standard error, the intercept, :math:`R^2` and
+        the number of observations.
+
+    Raises
+    ------
+    ValueError
+        If the inputs are not one-dimensional or differ in length, fewer
+        than three observations remain, the areas are all equal, or (under
+        the default ``invalid`` option) a price or an area is zero or
+        negative. Under ``"warn"`` and ``"nan"`` such observations are left
+        out; missing values (``nan``) are always left out.
+
+    See Also
+    --------
+    HedonicPriceRegression : Prices on several characteristics.
+    comparable_property_value : Use the elasticity to compare by size.
+
+    Notes
+    -----
+    Estimate the elasticity on many observations of one property type and
+    keep it as a property of the type: on a handful of comparables the
+    slope is set by the two extreme areas. Check the standard error, and
+    distrust an estimate below 0 or above 1, which points at mixed
+    property types or listings priced mechanically per unit of area rather
+    than at a market fact. Listings priced at a fixed rate per unit of area
+    (for example a seller's whole building at one rate) pull the estimate
+    towards 1; remove them first.
+
+    References
+    ----------
+    .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 26, "Relative valuation".
+    .. [2] S. Rosen, "Hedonic Prices and Implicit Markets: Product
+       Differentiation in Pure Competition", *Journal of Political
+       Economy* 82(1), 1974, pp. 34-55, https://doi.org/10.1086/260169.
+
+    Examples
+    --------
+    Prices that grow with the square root of the area:
+
+    >>> import numpy as np
+    >>> from investval.real_estate import price_area_elasticity
+    >>> area = np.array([10.0, 12.0, 14.0, 18.0, 25.0])
+    >>> res = price_area_elasticity(1e6 * np.sqrt(area / 14.0), area)
+    >>> round(res.elasticity, 3), res.n_observations
+    (0.5, 5)
+    """
+    price, area = align_pandas(price, area)
+    p = np.asarray(price, dtype=np.float64)
+    s = np.asarray(area, dtype=np.float64)
+    if p.ndim != 1 or s.ndim != 1:
+        raise ValueError("price and area must be one-dimensional")
+    if p.shape != s.shape:
+        raise ValueError(
+            f"price and area must have the same length; got {p.size} and {s.size}"
+        )
+    known = np.isfinite(p) & np.isfinite(s)
+    domain_check(known & ((p <= 0.0) | (s <= 0.0)), "price and area must be positive")
+    keep = known & (p > 0.0) & (s > 0.0)
+    n = int(keep.sum())
+    if n < 3:
+        raise ValueError(
+            f"need at least 3 observations with a positive price and area; got {n}"
+        )
+    x, y = np.log(s[keep]), np.log(p[keep])
+    if np.ptp(x) == 0.0:
+        raise ValueError("the observations must have different areas")
+    ols = FactorRegression().fit(x, y)
+    return PriceAreaElasticityResult(
+        elasticity=float(ols.coef_[0]),
+        standard_error=float(ols.coef_standard_error_[0]),
+        intercept=float(ols.intercept_),
+        r2=float(ols.r2_),
+        n_observations=n,
+    )
+
+
+def _lower_weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Smallest value at which the cumulative weight reaches half the total."""
+    order = np.argsort(values, kind="stable")
+    cumulative = np.cumsum(weights[order])
+    index = int(np.searchsorted(cumulative, cumulative[-1] / 2.0, side="left"))
+    return float(values[order][min(index, values.size - 1)])
+
+
+@dataclass(frozen=True, repr=False)
+class ComparableMedianResult(Result):
+    r"""Outcome of :func:`comparable_median_value`.
+
+    Attributes
+    ----------
+    value : float, ndarray or pandas object
+        :math:`\tilde P \, (S / \tilde S)^\beta`: the median price scaled
+        from the median area to the property's area.
+    median_price : float
+        Weighted median price of the comparables, :math:`\tilde P`.
+    median_area : float
+        Weighted median area of the comparables, :math:`\tilde S`.
+    area_elasticity : float
+        The elasticity :math:`\beta` used.
+    jackknife_shift : float
+        Largest relative change of the value when one comparable is
+        dropped; ``nan`` with fewer than two comparables. It does not
+        depend on the property's area.
+    stable : bool
+        True where ``jackknife_shift`` does not exceed ``max_shift``; False
+        otherwise, including when the shift cannot be computed.
+    shifts : pandas.Series
+        The relative change of the value when each comparable is dropped,
+        indexed like the comparables used: the comparables the value
+        depends on most come first in ``shifts.sort_values()``.
+    """
+
+    value: Any
+    median_price: float
+    median_area: float
+    area_elasticity: float
+    jackknife_shift: float
+    stable: bool
+    shifts: pd.Series
+
+
+def comparable_median_value(
+    comparables: pd.DataFrame,
+    area: FloatLike,
+    *,
+    area_elasticity: float = 1.0,
+    weights: Any = None,
+    max_shift: float = 0.20,
+) -> ComparableMedianResult:
+    r"""Value a property from the median comparable, and test that the median is stable.
+
+    The median of the comparables' prices resists outliers better than
+    their average, which is why it is used with asking prices and other
+    noisy samples. Its weakness is a sample made of two groups at
+    different price levels (two buildings, two kinds of units): the median
+    then sits at the edge of one group and jumps to the other when a single
+    comparable is added or removed. The value is
+
+    .. math::
+
+        V = \tilde P \left(\frac{S}{\tilde S}\right)^\beta ,
+
+    the weighted median price :math:`\tilde P` scaled from the weighted
+    median area :math:`\tilde S` to the property's area :math:`S` with the
+    price-to-area elasticity :math:`\beta` (:func:`price_area_elasticity`).
+    Its stability is measured with the jackknife [2]_: the value is
+    recomputed with each comparable left out in turn, and the largest
+    relative change is compared with ``max_shift``. An addition to the
+    book.
+
+    Parameters
+    ----------
+    comparables : pandas.DataFrame
+        One row per comparable with the columns ``price`` and ``area``.
+        Rows with a missing price or area (or weight) are left out.
+    area : float, array_like or pandas object
+        Area of the property to value; positive.
+    area_elasticity : float, default 1.0
+        Elasticity :math:`\beta` of price with respect to area; 1 scales
+        the median price per unit of area, 0 takes the median price as it
+        is.
+    weights : array_like or pandas.Series, optional
+        Non-negative weight of each comparable (for example a weight that
+        falls with distance); a Series is matched to the rows by label, an
+        array by position. Equal weights by default.
+    max_shift : float, default 0.20
+        Largest relative change from dropping one comparable for which the
+        value counts as stable. The default is the maintainers' choice, not
+        a published standard: it equals the :math:`\pm 20\,\%` band in
+        which a backtest of median-of-comparables estimates of parking
+        spaces counted an estimate as accurate, was fixed before the test,
+        and estimates beyond it fell inside the band markedly less often.
+        Set it to the accuracy band of your own backtest.
+
+    Returns
+    -------
+    ComparableMedianResult
+        The value, the medians, the largest shift, the stability flag and
+        the shift for each comparable.
+
+    Raises
+    ------
+    TypeError
+        If ``comparables`` is not a DataFrame.
+    ValueError
+        If ``price`` or ``area`` is missing, ``weights`` does not match
+        the rows, no comparable has a price and an area, or (under the
+        default ``invalid`` option) the property's area is not positive, a
+        comparable's price or area is not positive, a weight is negative
+        or ``max_shift`` is negative. Under ``"warn"`` and ``"nan"``
+        invalid comparables are left out and an invalid area blanks only
+        its value.
+
+    See Also
+    --------
+    comparable_property_value : Averages of standardized prices.
+    price_area_elasticity : The elasticity for ``area_elasticity``.
+
+    Notes
+    -----
+    The median is the lower weighted median: the smallest price at which
+    the cumulative weight of the sorted comparables reaches half the total.
+    It is always an observed price; with equal weights and an even number
+    of comparables it is the lower of the two middle prices, not their
+    average. The medians of price and of area are taken separately, so the
+    value scales the typical comparable rather than adjusting each one.
+
+    The jackknife is known to estimate the variance of a median badly [2]_;
+    the shift here is not a variance but a sensitivity check, the
+    leave-one-out influence of the most influential comparable. A large
+    shift says the value rests on one comparable, or on the boundary
+    between two groups; inspect ``shifts`` and the comparables before
+    using the value.
+
+    References
+    ----------
+    .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 26, "Relative valuation".
+    .. [2] B. Efron, *The Jackknife, the Bootstrap and Other Resampling
+       Plans* (SIAM, 1982), ch. 2-3, https://doi.org/10.1137/1.9781611970319.
+
+    Examples
+    --------
+    Three spaces offered at about 1 million and three at about 2 million:
+    leaving out one of the cheaper ones moves the median to the other
+    group.
+
+    >>> import pandas as pd
+    >>> from investval.real_estate import comparable_median_value
+    >>> comps = pd.DataFrame(
+    ...     {
+    ...         "price": [1.0e6, 1.05e6, 1.1e6, 2.0e6, 2.1e6, 2.2e6],
+    ...         "area": [13.0, 14.0, 14.0, 14.0, 15.0, 16.0],
+    ...     }
+    ... )
+    >>> res = comparable_median_value(comps, 21.0, area_elasticity=0.4)
+    >>> round(res.value), round(res.jackknife_shift, 3), res.stable
+    (1293687, 0.818, False)
+    """
+    if not isinstance(comparables, pd.DataFrame):
+        raise TypeError(
+            f"comparables must be a pandas DataFrame; got {type(comparables).__name__}"
+        )
+    for column in ("price", "area"):
+        if column not in comparables.columns:
+            raise ValueError(f"comparables needs a {column!r} column")
+    if not np.isscalar(area_elasticity) or not np.isscalar(max_shift):
+        raise TypeError("area_elasticity and max_shift must be numbers")
+    price = comparables["price"].to_numpy(dtype=np.float64, na_value=np.nan)
+    comp_area = comparables["area"].to_numpy(dtype=np.float64, na_value=np.nan)
+    if weights is None:
+        w = np.ones(price.size)
+    elif isinstance(weights, pd.Series):
+        w = weights.reindex(comparables.index).to_numpy(
+            dtype=np.float64, na_value=np.nan
+        )
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+        if w.shape != price.shape:
+            raise ValueError(
+                f"weights must have one value per comparable ({price.size}); "
+                f"got shape {w.shape}"
+            )
+    known = np.isfinite(price) & np.isfinite(comp_area) & np.isfinite(w)
+    domain_check(
+        known & ((price <= 0.0) | (comp_area <= 0.0)),
+        "the comparables' price and area must be positive",
+    )
+    domain_check(known & (w < 0.0), "weights must be non-negative")
+    shift_mask = domain_check(max_shift < 0.0, "max_shift must be non-negative")
+    keep = known & (price > 0.0) & (comp_area > 0.0) & (w >= 0.0)
+    if not keep.any() or w[keep].sum() <= 0.0:
+        raise ValueError("no comparable with a price, an area and a positive weight")
+    price, comp_area, w = price[keep], comp_area[keep], w[keep]
+    labels = comparables.index[keep]
+    beta = float(area_elasticity)
+
+    def _medians(rows: np.ndarray) -> tuple[float, float]:
+        return (
+            _lower_weighted_median(price[rows], w[rows]),
+            _lower_weighted_median(comp_area[rows], w[rows]),
+        )
+
+    everything = np.ones(price.size, dtype=bool)
+    median_price, median_area = _medians(everything)
+    shift_values = np.full(price.size, np.nan)
+    for j in range(price.size):
+        rest = everything.copy()
+        rest[j] = False
+        if rest.any() and w[rest].sum() > 0.0:
+            # V_-j / V for any area S: the medians without comparable j.
+            price_j, area_j = _medians(rest)
+            ratio = price_j / median_price * (median_area / area_j) ** beta
+            shift_values[j] = abs(ratio - 1.0)
+    shifts = pd.Series(shift_values, index=labels, name="shift")
+    largest = (
+        float(np.nanmax(shift_values))
+        if price.size > 1 and np.isfinite(shift_values).any()
+        else float("nan")
+    )
+    stable = bool(largest <= max_shift) if shift_mask is None else False
+
+    a = prepare(area)[0]
+    area_mask = domain_check(a <= 0.0, "area must be positive")
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        value = median_price * (a / median_area) ** beta
+    return ComparableMedianResult(
+        value=finalize(apply_mask(value, area_mask)),
+        median_price=median_price,
+        median_area=median_area,
+        area_elasticity=beta,
+        jackknife_shift=largest,
+        stable=stable,
+        shifts=shifts,
     )
 
 
@@ -1389,6 +1834,290 @@ def land_holding_npv(
         )
         result = v * (((1.0 + g) / (1.0 + k)) ** n - 1.0 - tau * taxes)
     return finalize(apply_mask(result, mask))
+
+
+# ---------------------------------------------------------------------------
+# Reservation price and break-even appreciation (an addition to the book)
+# ---------------------------------------------------------------------------
+
+
+def _holding_masks(
+    base_cash_flow: Any, discount_rate: Any, n_years: Any, income_growth: Any
+) -> list[Any]:
+    """Domain checks shared by the reservation price and its inverse."""
+    return [
+        domain_check(base_cash_flow < 0.0, "base_cash_flow must be non-negative"),
+        domain_check(n_years <= 0.0, "n_years must be positive"),
+        domain_check(
+            discount_rate <= -1.0, "discount_rate must be greater than -1 (-100 %)"
+        ),
+        domain_check(
+            income_growth <= -1.0, "income_growth must be greater than -1 (-100 %)"
+        ),
+    ]
+
+
+def _income_value(
+    base_cash_flow: Any, discount_rate: Any, n_years: Any, income_growth: Any
+) -> Any:
+    """Present value of ``base_cash_flow`` grown for years 1, ..., n."""
+    # The rates were checked by the caller; nan stands in for the invalid
+    # ones so that the annuity does not report them a second time.
+    r = _nan_where(discount_rate, discount_rate <= -1.0)
+    g = _nan_where(income_growth, income_growth <= -1.0)
+    return tvm.growing_annuity_present_value(base_cash_flow * (1.0 + g), r, g, n_years)
+
+
+def reservation_price(
+    base_cash_flow: FloatLike,
+    discount_rate: FloatLike,
+    appreciation: FloatLike,
+    n_years: FloatLike,
+    *,
+    income_growth: FloatLike = 0.0,
+) -> Any:
+    r"""Highest price at which buying a property earns a required return.
+
+    An investor pays :math:`P`, receives the property's cash flow for
+    :math:`n` years and resells it at :math:`P (1 + g)^n`. The reservation
+    price is the :math:`P` at which the internal rate of return of that
+    investment equals the investor's required return :math:`r`; paying more
+    earns less. It is the investment value (worth) of IVS 104 [2]_: it
+    depends on the investor's required return and beliefs about growth, so
+    two investors have different ones, and it is not a market value.
+
+    An addition to the book: it is the discounted cash flow value of
+    :func:`property_dcf` (ch. 26) [1]_ with the resale value tied to the
+    purchase price, solved for the price.
+
+    Parameters
+    ----------
+    base_cash_flow : float, array_like or pandas object
+        Cash flow of the current year, after operating expenses, capital
+        maintenance and taxes, before debt payments; non-negative. Year
+        :math:`t` brings :math:`A (1 + g_A)^t`. Income before taxes
+        overstates the price.
+    discount_rate : float, array_like or pandas object
+        The investor's required return.
+    appreciation : float, array_like or pandas object
+        Annual growth of the property's price until the resale; must be
+        below ``discount_rate``.
+    n_years : float, array_like or pandas object
+        Holding period in years; positive.
+    income_growth : float, array_like or pandas object, default 0.0
+        Annual growth of the cash flow :math:`g_A`. Zero errs on the side of
+        paying less.
+
+    Returns
+    -------
+    float, ndarray or pandas object
+        :math:`P = A \, a(r, n, g_A) \,/\, \left(1 - \left(\frac{1 + g}{1 +
+        r}\right)^n\right)`.
+
+    Raises
+    ------
+    ValueError
+        Under the default ``invalid`` option, if ``appreciation`` is not
+        below ``discount_rate``, ``base_cash_flow`` is negative,
+        ``n_years`` is not positive, or a rate is not above -1. Under
+        ``"nan"`` such a case gives ``nan``: no price earns the return
+        (appreciation at or above the required return would justify any
+        price, a sign that the growth assumption is unrealistic).
+
+    See Also
+    --------
+    breakeven_appreciation : The inverse problem, for a given price.
+    property_dcf : Value from explicit cash flows and a terminal value.
+    investval.tvm.irr : The return earned at a given price.
+
+    Notes
+    -----
+    The price solves :math:`P = A \, a(r, n, g_A) + P \left(\frac{1 + g}{1 +
+    r}\right)^n`, where
+
+    .. math::
+
+        a(r, n, g_A) = \sum_{t=1}^{n} \frac{(1 + g_A)^t}{(1 + r)^t}
+        = \frac{1 + g_A}{r - g_A} \left(1 - \left(\frac{1 + g_A}{1 +
+        r}\right)^n\right),
+
+    equal to :math:`n` when :math:`g_A = r`. Flat income and a flat price
+    give :math:`A / r` for any horizon; income and price growing alike give
+    the growing perpetuity :math:`A (1 + g) / (r - g)`. The denominator is
+    computed as :math:`-\operatorname{expm1}(n \log(1 + (g - r)/(1 + r)))`,
+    exact when the appreciation is close to the required return.
+
+    References
+    ----------
+    .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 26, "Discounted cash flow valuation".
+    .. [2] International Valuation Standards Council, *International
+       Valuation Standards*, IVS 104 "Bases of Value", "Investment
+       Value/Worth", https://www.ivsc.org/standards/.
+
+    Examples
+    --------
+    A property bringing 10,000 a year after expenses and taxes, held for
+    ten years by an investor who requires 10 % and expects prices to rise
+    3 % a year:
+
+    >>> from investval.real_estate import reservation_price
+    >>> round(reservation_price(10_000.0, 0.10, 0.03, 10))
+    127517
+
+    Without appreciation the price is the perpetuity :math:`A / r`:
+
+    >>> round(reservation_price(10_000.0, 0.10, 0.0, 10))
+    100000
+    """
+    a, r, g, n, ga = prepare(
+        base_cash_flow, discount_rate, appreciation, n_years, income_growth
+    )
+    mask = combine_masks(
+        *_holding_masks(a, r, n, ga),
+        domain_check(g <= -1.0, "appreciation must be greater than -1 (-100 %)"),
+        # Only for valid rates, so that one bad input gives one message.
+        domain_check(
+            (g >= r) & (r > -1.0) & (g > -1.0),
+            "appreciation must be below discount_rate: otherwise any price "
+            "earns the required return",
+        ),
+    )
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        income = _income_value(a, r, n, ga)
+        # 1 - ((1 + g)/(1 + r))^n, exact when g is close to r.
+        reversion = -np.expm1(n * np.log1p((g - r) / (1.0 + r)))
+        result = income / reversion
+    return finalize(apply_mask(result, mask))
+
+
+@dataclass(frozen=True, repr=False)
+class BreakevenAppreciationResult(Result):
+    """Outcome of :func:`breakeven_appreciation`.
+
+    Attributes
+    ----------
+    appreciation : float, ndarray or pandas object
+        Annual price growth at which the price paid earns the required
+        return; ``nan`` where the income covers the return on its own
+        (``income_covers``) or the inputs are invalid.
+    income_covers : bool, ndarray or pandas object
+        True where the present value of the cash flows reaches the price:
+        no appreciation is needed (a resale for nothing still earns the
+        required return). False where an appreciation is needed and where
+        the inputs are invalid, so ``nan`` with ``income_covers`` False
+        means "no answer", not "no growth needed".
+    pv_cash_flows : float, ndarray or pandas object
+        Present value of the cash flows of the holding period.
+    breakeven_resale_value : float, ndarray or pandas object
+        Resale price in year *n* that earns exactly the required return:
+        :math:`(P - PV) (1 + r)^n`; zero or negative where the income
+        covers the return.
+    """
+
+    appreciation: Any
+    income_covers: Any
+    pv_cash_flows: Any
+    breakeven_resale_value: Any
+
+
+def breakeven_appreciation(
+    price: FloatLike,
+    base_cash_flow: FloatLike,
+    discount_rate: FloatLike,
+    n_years: FloatLike,
+    *,
+    income_growth: FloatLike = 0.0,
+) -> BreakevenAppreciationResult:
+    r"""Price growth at which buying a property at a given price breaks even.
+
+    The inverse of :func:`reservation_price`: how fast the price must rise
+    for a purchase at ``price`` to earn the required return. It is a
+    threshold, not a forecast - buy if you believe the price will rise
+    faster - and needs no assumption about future prices. An addition to
+    the book (see :func:`reservation_price`).
+
+    Parameters
+    ----------
+    price : float, array_like or pandas object
+        Price paid today; positive.
+    base_cash_flow : float, array_like or pandas object
+        Cash flow of the current year, after expenses and taxes;
+        non-negative. Year :math:`t` brings :math:`A (1 + g_A)^t`.
+    discount_rate : float, array_like or pandas object
+        The investor's required return.
+    n_years : float, array_like or pandas object
+        Holding period in years; positive.
+    income_growth : float, array_like or pandas object, default 0.0
+        Annual growth of the cash flow.
+
+    Returns
+    -------
+    BreakevenAppreciationResult
+        The break-even appreciation, whether the income covers the return
+        on its own, the present value of the cash flows and the break-even
+        resale price.
+
+    Raises
+    ------
+    ValueError
+        Under the default ``invalid`` option, if ``price`` is not positive,
+        ``base_cash_flow`` is negative, ``n_years`` is not positive, or a
+        rate is not above -1.
+
+    See Also
+    --------
+    reservation_price : The price for a given appreciation.
+    land_breakeven_appreciation : Land that pays no income.
+
+    Notes
+    -----
+    With :math:`PV = A \, a(r, n, g_A)` (see :func:`reservation_price`),
+
+    .. math::
+
+        g^* = (1 + r) \left(\frac{P - PV}{P}\right)^{1/n} - 1
+        \quad \text{when } PV < P .
+
+    Without income :math:`g^* = r`: the price alone must earn the return.
+
+    References
+    ----------
+    .. [1] A. Damodaran, *Investment Valuation*, 3rd ed. (Wiley, 2012),
+       ch. 26, "Discounted cash flow valuation".
+
+    Examples
+    --------
+    The property of :func:`reservation_price` bought for 150,000 needs
+    prices to rise 4.35 % a year to earn 10 % over ten years:
+
+    >>> from investval.real_estate import breakeven_appreciation
+    >>> res = breakeven_appreciation(150_000.0, 10_000.0, 0.10, 10)
+    >>> round(res.appreciation, 4), res.income_covers
+    (0.0435, False)
+    """
+    p, a, r, n, ga = prepare(
+        price, base_cash_flow, discount_rate, n_years, income_growth
+    )
+    mask = combine_masks(
+        domain_check(p <= 0.0, "price must be positive"),
+        *_holding_masks(a, r, n, ga),
+    )
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        income = apply_mask(_income_value(a, r, n, ga), mask)
+        remainder = apply_mask(p - income, mask)
+        covers = remainder <= 0.0
+        growth = (1.0 + r) * (remainder / p) ** (1.0 / n) - 1.0
+        growth = _nan_where(growth, covers)
+        resale = remainder * (1.0 + r) ** n
+    if not isinstance(covers, (pd.Series, pd.DataFrame)):
+        covers = np.asarray(covers, dtype=bool)
+    return BreakevenAppreciationResult(
+        appreciation=finalize(apply_mask(growth, mask)),
+        income_covers=finalize(covers),
+        pv_cash_flows=finalize(income),
+        breakeven_resale_value=finalize(apply_mask(resale, mask)),
+    )
 
 
 # ---------------------------------------------------------------------------
