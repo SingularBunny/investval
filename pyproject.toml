@@ -37,10 +37,6 @@ classifiers = [
     "Typing :: Typed",
 ]
 
-[project.urls]
-Documentation = "https://github.com/investval/investval"
-Source = "https://github.com/investval/investval"
-
 [dependency-groups]
 test = [
     "pytest>=8.1",

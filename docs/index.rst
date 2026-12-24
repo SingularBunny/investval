@@ -6,33 +6,48 @@ investval
 
 **investval** is a Python library that implements the valuation methods of
 Aswath Damodaran's *Investment Valuation: Tools and Techniques for
-Determining the Value of Any Asset* (3rd edition, Wiley, 2012; Russian
-translation «Инвестиционная оценка. Инструменты и методы оценки любых
-активов», Альпина Паблишер, 2025): discounted cash flow models, relative
-valuation with multiples, option pricing and real options, and the special
-cases the book covers, from banks to start-ups and real estate.
+Determining the Value of Any Asset* (3rd edition, Wiley, 2012), a standard
+textbook on valuing companies and assets. It covers discounted cash flow
+models, relative valuation with multiples, option pricing and real options,
+and the special cases of the book, from banks to start-ups and real estate.
+The library is in alpha: the interface may change before version 1.0.
+
+It was built and tested against the Russian translation («Инвестиционная
+оценка. Инструменты и методы оценки любых активов», Альпина Паблишер, 2025),
+whose chapters match the English ones; the documentation cites its pages,
+and :doc:`glossary` maps the names in the code to its terms. The book's
+worked examples are called *illustrations* and numbered by chapter
+(illustration 13.1 is the first example of chapter 13).
 
 It is built in the image of NumPy, pandas and scikit-learn:
 
-* **Vectorised formulas.** Every formula accepts floats, NumPy arrays and
-  pandas objects and returns the same kind; arrays broadcast, so one call
-  produces a whole sensitivity table.
+* **Vectorised formulas.** Formulas accept floats, NumPy arrays and pandas
+  objects and return the same kind; arrays broadcast, so one call produces a
+  whole sensitivity table.
 * **pandas in, pandas out.** A Series of betas gives a Series of costs of
   equity with the same index; year-by-year projections and comparison
   tables are DataFrames.
-* **Estimators with the scikit-learn API** for the methods that learn from
-  data: regression betas, sector regressions of multiples, historical growth.
-* **Tested against the book.** The worked illustrations of the book are the
-  test suite; every public function documents its formula and the chapter it
-  comes from.
+* **Estimators with the scikit-learn interface** for the methods that learn
+  from data (regression betas, regressions of multiples, historical growth);
+  they work in scikit-learn pipelines and cross-validation, though
+  scikit-learn is not a dependency.
+* **Tested against the book.** 540 tests recompute the book's illustrations
+  from its printed inputs; 3,644 tests in all. Where the book misprints a
+  number, :doc:`book_errata` says so.
 
 .. code-block:: python
 
    import investval as iv
 
-   # Consolidated Edison, book illustration 13.1: Gordon growth model
+   # Consolidated Edison, book illustration 13.1: the cost of equity from the
+   # capital asset pricing model, then the Gordon growth model
    ke = iv.cost_of_capital.capm_cost_of_equity(0.035, beta=0.80, equity_risk_premium=0.05)
    iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035)
+   # 57.44 (the book prints 57.46 after rounding intermediate results)
+
+The reference tables of the book describe markets at the start of 2011:
+they reproduce its examples, but are not current market data; every function
+that reads one accepts your own.
 
 .. toctree::
    :maxdepth: 2

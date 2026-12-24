@@ -4,18 +4,26 @@
 Getting started
 ===============
 
+You do not need the book to use investval: every function documents its
+formula and its inputs, and the user guide explains each method. The
+references to the book (chapter, illustration, page of the Russian
+edition) are there so that readers of the book can find the method behind
+a function, and the other way round.
+
 Installation
 ============
 
 investval needs Python 3.12 or newer and depends only on NumPy, SciPy and
-pandas. From a checkout of the repository::
+pandas. It is not published on PyPI; install it from a copy of the
+repository, in the repository folder::
 
     pip install .
 
-or, for development, with `uv <https://docs.astral.sh/uv/>`_::
+For development the project uses `uv <https://docs.astral.sh/uv/>`_, a
+package and environment manager::
 
-    uv sync          # creates .venv with the package and all dev tools
-    uv run pytest    # runs the test suite, including docstring examples
+    uv sync          # creates .venv with the package and the development tools
+    uv run pytest    # runs the tests, the docstring examples and these pages
 
 Import convention::
 
@@ -24,33 +32,54 @@ Import convention::
 Conventions in one minute
 =========================
 
-* **Rates are decimals**: ``0.08`` means 8 %. Growth rates, margins, payout
+* **Rates are decimals.** ``0.08`` means 8 %; growth rates, margins, payout
   ratios and tax rates too.
 * **Cash flows arrive at the end of each year** unless a function has a
   ``mid_year`` switch.
-* **Same kind in, same kind out**: a float gives a float, an array an array,
-  a pandas Series a Series with the same index.
-* **Invalid inputs raise** by default (for example a stable growth rate that
-  is not below the discount rate). For sensitivity grids switch to ``nan``
-  for the offending cells with :func:`investval.config_context`.
+* **Same kind in, same kind out.** A float gives a float, an array an
+  array, a pandas Series a Series with the same index. When inputs are
+  mixed, any pandas input makes the result pandas; otherwise any array makes
+  it an array. Series are matched by label, as in pandas arithmetic.
+* **Invalid inputs raise** by default, for example a stable growth rate that
+  is not below the discount rate. In a sensitivity grid the offending cells
+  can become ``nan`` instead (see the end of this page).
+* **Models return result objects.** A model with several outputs returns a
+  frozen dataclass: read its fields as attributes, print ``summary()``.
+  Single formulas return plain numbers.
 
 A first valuation
 =================
 
 The book opens its chapter on dividend discount models with Consolidated
 Edison, a regulated utility: dividends of $2.22 per share in 2010, a beta
-of 0.80, a risk-free rate of 3.5 % and an equity risk premium of 5 %. With a
-stable growth rate equal to the risk-free rate, the Gordon growth model
-values the stock at about $57 (illustration 13.1):
+of 0.80, a risk-free rate of 3.5 % and an equity risk premium of 5 %
+(illustration 13.1). Two formulas do the work. The capital asset pricing
+model gives the cost of equity,
+
+.. math::
+
+   k_e = r_f + \beta \times \text{equity risk premium},
+
+and the Gordon growth model values a stock whose dividend grows at a
+constant rate :math:`g` forever, from next year's dividend :math:`D_1`:
+
+.. math::
+
+   P = \frac{D_1}{k_e - g}.
+
+With a stable growth rate equal to the risk-free rate:
 
 .. code-block:: python
 
    >>> import investval as iv
    >>> ke = iv.cost_of_capital.capm_cost_of_equity(0.035, beta=0.80, equity_risk_premium=0.05)
-   >>> ke
+   >>> round(ke, 4)
    0.075
-   >>> iv.tvm.growing_perpetuity_present_value(2.22 * 1.035, rate=ke, growth=0.035)
-   57.44...
+   >>> round(iv.dcf.ddm_gordon(next_dividend=2.22 * 1.035, cost_of_equity=ke, growth=0.035), 2)
+   57.44
+
+The book prints $57.46: it rounds intermediate results, investval does not.
+:doc:`book_errata` lists every such difference.
 
 The same call on arrays gives a sensitivity table in one line: rows are
 costs of equity, columns stable growth rates.
@@ -60,12 +89,12 @@ costs of equity, columns stable growth rates.
    >>> import numpy as np
    >>> rates = np.array([[0.07], [0.075], [0.08]])
    >>> growth = np.array([0.025, 0.03, 0.035])
-   >>> iv.tvm.growing_perpetuity_present_value(2.22 * (1 + growth), rates, growth).round(2)
+   >>> iv.dcf.ddm_gordon(2.22 * (1 + growth), rates, growth).round(2)
    array([[50.57, 57.16, 65.65],
           [45.51, 50.81, 57.44],
           [41.37, 45.73, 51.06]])
 
-And pandas objects keep their labels:
+pandas objects keep their labels:
 
 .. code-block:: python
 
@@ -76,11 +105,44 @@ And pandas objects keep their labels:
    Exelon    0.070
    dtype: float64
 
+A model with several outputs returns a result object. Here the Procter &
+Gamble two-stage dividend model of illustration 13.3: earnings per share of
+$3.82 growing 10 % a year for five years with half paid out, then 3 %
+forever:
+
+.. code-block:: python
+
+   >>> res = iv.dcf.ddm_two_stage(
+   ...     base_eps=3.82, high_growth=0.10, n_years=5, cost_of_equity=0.08,
+   ...     stable_growth=0.03, payout_ratio=0.50, stable_roe=0.12, stable_cost_of_equity=0.085,
+   ... )
+   >>> round(res.value, 2), round(res.pv_terminal_value, 2)
+   (68.9, 58.81)
+   >>> res.projection[["eps", "dps"]].round(2).head(2)
+            eps   dps
+   period
+   1       4.20  2.10
+   2       4.62  2.31
+
+When some inputs make the formula meaningless, the default is an exception.
+For a grid, switch the meaningless cells to ``nan`` for a block of code:
+
+.. code-block:: python
+
+   >>> with iv.config_context(invalid="nan"):
+   ...     grid = iv.tvm.growing_perpetuity_present_value(
+   ...         1.0, np.array([[0.03], [0.05]]), np.array([0.02, 0.04])
+   ...     )
+   >>> grid.round(2)
+   array([[100.  ,    nan],
+          [ 33.33, 100.  ]])
+
 Where next
 ==========
 
+* :doc:`tutorial` values one company from start to finish.
 * The :doc:`user_guide/index` walks through the book chapter by chapter.
 * :doc:`user_guide/pandas` shows sensitivity grids, labelled data and the
   invalid-input policy in depth.
-* :doc:`book_map` tells you which module implements the chapter you are
-  reading.
+* :doc:`book_map` tells readers of the book which module implements each
+  chapter.
