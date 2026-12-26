@@ -21,7 +21,7 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
-Current development version: `0.2.0.dev5`.
+Current development version: `0.2.0.dev6`.
 
 ### Added
 
@@ -68,6 +68,10 @@ Current development version: `0.2.0.dev5`.
   `adaptive_comparable_value` and `comparable_backtest`: the median price per scaled area
   times the subject's scaled area, beside the default `"median_price"` (unchanged).
   `ComparableMedianResult` gains `unit_price` and `median_unit_price`.
+- `investval.stats.weighted_median(values, weights=None, *, kind="lower")`: the lower or
+  upper weighted median, always an observed value, in plain Python for short samples (a few
+  microseconds) and NumPy for long ones. `comparable_median_value` uses it, so the definition
+  is one.
 
 ### Changed
 
@@ -76,6 +80,10 @@ Current development version: `0.2.0.dev5`.
 - `real_estate.property_fcff` and `property_fcfe` accept `tax=` (a `TaxRegime`) and
   `operating_expenses=`; `tax_rate` is now optional, and exactly one of the two must be given.
   Calls that pass `tax_rate` work as before.
+- `real_estate.comparable_median_value` with `area_elasticity=0` no longer needs areas: the
+  `area` column is optional, comparables with a missing area are kept, and the subject's area
+  is ignored (it may be `nan`), as `adaptive_comparable_value` already documented. Values with
+  areas given are unchanged.
 
 ## [0.1.0] — 2026-12-24
 

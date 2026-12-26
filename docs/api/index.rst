@@ -105,12 +105,13 @@ time on the market and the cost of vacancy, and owner taxes as a pluggable regim
 Infrastructure
 ==============
 
-Reference tables, the estimator base classes and the exceptions.
+Reference tables, shared statistics, the estimator base classes and the exceptions.
 
 .. autosummary::
    :toctree: generated
    :recursive:
 
    datasets
+   stats
    base
    exceptions

@@ -85,6 +85,7 @@ from .base import BaseEstimator, RegressorMixin, check_is_fitted
 from .cost_of_capital import capm_cost_of_equity, lever_beta
 from .dcf import DCFResult, discount_cash_flows
 from .risk import FactorRegression
+from .stats import weighted_median
 from .tax import TaxRegime
 
 __all__ = [
@@ -1407,10 +1408,7 @@ def price_area_elasticity(price: Any, area: Any) -> PriceAreaElasticityResult:
 
 def _lower_weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     """Smallest value at which the cumulative weight reaches half the total."""
-    order = np.argsort(values, kind="stable")
-    cumulative = np.cumsum(weights[order])
-    index = int(np.searchsorted(cumulative, cumulative[-1] / 2.0, side="left"))
-    return float(values[order][min(index, values.size - 1)])
+    return weighted_median(values, weights)
 
 
 @dataclass(frozen=True, repr=False)
@@ -1494,13 +1492,17 @@ def comparable_median_value(
     ----------
     comparables : pandas.DataFrame
         One row per comparable with the columns ``price`` and ``area``.
-        Rows with a missing price or area (or weight) are left out.
+        Rows with a missing price or area (or weight) are left out. When
+        ``area_elasticity`` is 0 the ``area`` column is optional and a
+        missing area does not leave a comparable out.
     area : float, array_like or pandas object
-        Area of the property to value; positive.
+        Area of the property to value; positive. Ignored (and may be
+        ``nan``) when ``area_elasticity`` is 0; the value then has the
+        shape, kind and labels of ``area``.
     area_elasticity : float, default 1.0
         Elasticity :math:`\beta` of price with respect to area; 1 scales
         the median price per unit of area, 0 takes the median price as it
-        is.
+        is (a rent per parking space, for example).
     weights : array_like or pandas.Series, optional
         Non-negative weight of each comparable (for example a weight that
         falls with distance); a Series is matched to the rows by label, an
@@ -1601,14 +1603,20 @@ def comparable_median_value(
         raise TypeError(
             f"comparables must be a pandas DataFrame; got {type(comparables).__name__}"
         )
-    for column in ("price", "area"):
-        if column not in comparables.columns:
-            raise ValueError(f"comparables needs a {column!r} column")
     if not np.isscalar(area_elasticity) or not np.isscalar(max_shift):
         raise TypeError("area_elasticity and max_shift must be numbers")
     check_option(unit_price, "unit_price", ("median_price", "median_ratio"))
+    beta = float(area_elasticity)
+    needs_area = beta != 0.0
+    for column in ("price", "area") if needs_area else ("price",):
+        if column not in comparables.columns:
+            raise ValueError(f"comparables needs a {column!r} column")
     price = comparables["price"].to_numpy(dtype=np.float64, na_value=np.nan)
-    comp_area = comparables["area"].to_numpy(dtype=np.float64, na_value=np.nan)
+    comp_area = (
+        comparables["area"].to_numpy(dtype=np.float64, na_value=np.nan)
+        if "area" in comparables.columns
+        else np.full(price.size, np.nan)
+    )
     if weights is None:
         w = np.ones(price.size)
     elif isinstance(weights, pd.Series):
@@ -1622,25 +1630,38 @@ def comparable_median_value(
                 f"weights must have one value per comparable ({price.size}); "
                 f"got shape {w.shape}"
             )
-    known = np.isfinite(price) & np.isfinite(comp_area) & np.isfinite(w)
-    domain_check(
-        known & ((price <= 0.0) | (comp_area <= 0.0)),
-        "the comparables' price and area must be positive",
-    )
+    area_ok = np.isfinite(comp_area) & (comp_area > 0.0)
+    if needs_area:
+        known = np.isfinite(price) & np.isfinite(comp_area) & np.isfinite(w)
+        domain_check(
+            known & ((price <= 0.0) | (comp_area <= 0.0)),
+            "the comparables' price and area must be positive",
+        )
+    else:
+        known = np.isfinite(price) & np.isfinite(w)
+        domain_check(known & (price <= 0.0), "the comparables' price must be positive")
     domain_check(known & (w < 0.0), "weights must be non-negative")
     shift_mask = domain_check(max_shift < 0.0, "max_shift must be non-negative")
-    keep = known & (price > 0.0) & (comp_area > 0.0) & (w >= 0.0)
+    keep = known & (price > 0.0) & (w >= 0.0) & (area_ok | (not needs_area))
     if not keep.any() or w[keep].sum() <= 0.0:
-        raise ValueError("no comparable with a price, an area and a positive weight")
+        raise ValueError(
+            "no comparable with a price, an area and a positive weight"
+            if needs_area
+            else "no comparable with a price and a positive weight"
+        )
     price, comp_area, w = price[keep], comp_area[keep], w[keep]
+    # Without an elasticity only the price counts; an unusable area is
+    # blanked so that the median area is taken over the known areas only.
+    comp_area = np.where(area_ok[keep], comp_area, np.nan)
     labels = comparables.index[keep]
-    beta = float(area_elasticity)
-    per_scaled_area = price / comp_area**beta
+    per_scaled_area = price / comp_area**beta if needs_area else price
     by_ratio = unit_price == "median_ratio"
 
     def _value(rows: np.ndarray, s: Any) -> Any:
         # The value at area s from the comparables in rows; the old
         # median-price arithmetic is kept so that its results do not move.
+        if not needs_area:
+            return _lower_weighted_median(price[rows], w[rows])
         if by_ratio:
             return _lower_weighted_median(per_scaled_area[rows], w[rows]) * s**beta
         return (
@@ -1660,7 +1681,7 @@ def comparable_median_value(
             # V_-j / V, the same for any area S.
             ratio = (
                 _value(rest, 1.0) / median_unit_price
-                if by_ratio
+                if by_ratio or not needs_area
                 else _lower_weighted_median(price[rest], w[rest])
                 / median_price
                 * (median_area / _lower_weighted_median(comp_area[rest], w[rest]))
@@ -1676,11 +1697,14 @@ def comparable_median_value(
     stable = bool(largest <= max_shift) if shift_mask is None else False
 
     a = prepare(area)[0]
-    area_mask = domain_check(a <= 0.0, "area must be positive")
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        value = _value(everything, a)
+    if needs_area:
+        area_mask = domain_check(a <= 0.0, "area must be positive")
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            value = finalize(apply_mask(_value(everything, a), area_mask))
+    else:
+        value = _constant_like(a, median_price)
     return ComparableMedianResult(
-        value=finalize(apply_mask(value, area_mask)),
+        value=value,
         median_price=median_price,
         median_area=median_area,
         area_elasticity=beta,

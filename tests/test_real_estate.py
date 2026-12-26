@@ -2237,3 +2237,63 @@ class TestUnitPrice:
         old = _backtest(rows, area_elasticity=1.0).estimates
         # median price 2,250,000 scaled from the median area 20 to 15
         assert old.loc[0, "estimate"] == pytest.approx(1_687_500.0)
+
+
+class TestMedianWithoutArea:
+    """With no elasticity the comparables' and the subject's areas are not needed."""
+
+    def test_no_area_column(self):
+        comps = pd.DataFrame({"price": [9_000.0, 12_000.0, 10_000.0]})
+        res = rem.comparable_median_value(comps, np.nan, area_elasticity=0.0)
+        assert res.value == 10_000.0
+        assert np.isnan(res.median_area)
+        # Dropping 10,000 or 12,000 leaves the lower median at 9,000.
+        assert res.jackknife_shift == pytest.approx(0.1)
+
+    def test_missing_areas_keep_their_comparables(self):
+        comps = pd.DataFrame(
+            {"price": [9_000.0, 12_000.0, 10_000.0], "area": [np.nan, 14.0, np.nan]}
+        )
+        res = rem.comparable_median_value(comps, np.nan, area_elasticity=0.0)
+        assert res.value == 10_000.0
+        assert res.median_area == 14.0
+        assert len(res.shifts) == 3
+
+    def test_same_as_with_areas(self):
+        comps = pd.DataFrame(
+            {
+                "price": [9_000.0, 12_000.0, 10_000.0, 11_000.0],
+                "area": [12.0, 14.0, 15.0, 16.0],
+            }
+        )
+        with_area = rem.comparable_median_value(comps, 14.0, area_elasticity=0.0)
+        without = rem.comparable_median_value(
+            comps.drop(columns="area"), np.nan, area_elasticity=0.0
+        )
+        assert with_area.value == without.value == 10_000.0
+        assert with_area.jackknife_shift == without.jackknife_shift
+        assert_allclose(with_area.shifts, without.shifts)
+
+    def test_kind_of_area_is_kept(self):
+        comps = pd.DataFrame({"price": [9_000.0, 12_000.0, 10_000.0]})
+        area = pd.Series([np.nan, 20.0], index=["a", "b"])
+        res = rem.comparable_median_value(comps, area, area_elasticity=0.0)
+        assert isinstance(res.value, pd.Series)
+        assert res.value.tolist() == [10_000.0, 10_000.0]
+
+    def test_area_still_needed_with_an_elasticity(self):
+        comps = pd.DataFrame({"price": [9_000.0, 12_000.0]})
+        with pytest.raises(ValueError, match="'area' column"):
+            rem.comparable_median_value(comps, 14.0)
+
+    def test_weights_without_area(self):
+        comps = pd.DataFrame({"price": [9_000.0, 12_000.0, 10_000.0]})
+        res = rem.comparable_median_value(
+            comps, np.nan, area_elasticity=0.0, weights=[0.0, 5.0, 1.0]
+        )
+        assert res.value == 12_000.0
+
+    def test_no_price_left(self):
+        comps = pd.DataFrame({"price": [np.nan, np.nan]})
+        with pytest.raises(ValueError, match="price and a positive weight"):
+            rem.comparable_median_value(comps, np.nan, area_elasticity=0.0)
