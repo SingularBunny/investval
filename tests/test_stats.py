@@ -19,7 +19,9 @@ def _reference(values, weights, upper=False):
     order = np.argsort(v, kind="stable")
     cumulative = np.cumsum(w[order])
     side = "right" if upper else "left"
-    index = int(np.searchsorted(cumulative, cumulative[-1] / 2.0, side=side))
+    index = int(
+        np.searchsorted(cumulative, cumulative[-1] / 2.0 or cumulative[-1], side=side)
+    )
     return float(v[order][min(index, v.size - 1)])
 
 
@@ -124,6 +126,14 @@ class TestMissingAndInvalid:
             weighted_median([[1.0, 2.0]])
         with pytest.raises(ValueError, match="kind"):
             weighted_median([1.0], kind="middle")
+
+    def test_a_zero_weight_is_never_the_median(self):
+        # Half of the smallest subnormal weight rounds to zero.
+        for v in ([0.0, 1.0], np.r_[np.zeros(99), 1.0]):
+            w = np.zeros(len(v))
+            w[-1] = 5e-324
+            assert weighted_median(v, w) == 1.0
+            assert weighted_median(list(v), list(w)) == 1.0
 
     def test_infinite_values_are_values(self):
         assert weighted_median([-math.inf, 1.0, math.inf]) == 1.0

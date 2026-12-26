@@ -132,7 +132,9 @@ def weighted_median(values: Any, weights: Any = None, *, kind: str = "lower") ->
     total = float(cumulative[-1])
     if not total > 0.0:
         return math.nan
-    half = total / 2.0
+    # Half of the smallest subnormal total rounds to zero, which would let a
+    # value of zero weight "reach" it; the whole total is then the half.
+    half = total / 2.0 or total
     index = int(
         np.searchsorted(cumulative, half, side="right")
         if upper
@@ -176,7 +178,8 @@ def _python_median(values: Any, weights: Any, upper: bool) -> float:
     if not total > 0.0:
         return math.nan
     find = bisect_right if upper else bisect_left
-    return float(vs[order[min(find(cumulative, total / 2.0), n - 1)]])
+    half = total / 2.0 or total  # see the NumPy path
+    return float(vs[order[min(find(cumulative, half), n - 1)]])
 
 
 def _invalid_weight() -> float:
