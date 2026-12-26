@@ -40,7 +40,7 @@ References
 .. [2] J. Lei, M. G'Sell, A. Rinaldo, R. J. Tibshirani and L. Wasserman,
    "Distribution-Free Predictive Inference for Regression", *Journal of the
    American Statistical Association* 113(523), 2018, pp. 1094-1111,
-   https://doi.org/10.120/01621459.2017.1307116
+   https://doi.org/10.1080/01621459.2017.1307116
 .. [3] H. Papadopoulos, K. Proedrou, V. Vovk and A. Gammerman, "Inductive
    Confidence Machines for Regression", *ECML 2002*, LNCS 2430, pp. 345-356,
    https://doi.org/10.1007/3-540-36755-1_29
@@ -49,7 +49,7 @@ References
    Research* 40, 2011, pp. 815-840, https://doi.org/10.1613/jair.3198
 .. [5] R. L. Winkler, "A Decision-Theoretic Approach to Interval
    Estimation", *Journal of the American Statistical Association* 67(337),
-   1972, pp. 187-191, https://doi.org/10.120/01621459.1972.10481224
+   1972, pp. 187-191, https://doi.org/10.1080/01621459.1972.10481224
 .. [6] T. Gneiting and A. E. Raftery, "Strictly Proper Scoring Rules,
    Prediction, and Estimation", *Journal of the American Statistical
    Association* 102(477), 2007, pp. 359-378, section 6.2,
@@ -166,7 +166,7 @@ def conformal_quantiles(
     .. [1] J. Lei, M. G'Sell, A. Rinaldo, R. J. Tibshirani and L. Wasserman,
        "Distribution-Free Predictive Inference for Regression", *JASA*
        113(523), 2018, section 2.2,
-       https://doi.org/10.120/01621459.2017.1307116
+       https://doi.org/10.1080/01621459.2017.1307116
 
     Examples
     --------
@@ -226,7 +226,7 @@ def winkler_score(
     ----------
     .. [1] R. L. Winkler, "A Decision-Theoretic Approach to Interval
        Estimation", *JASA* 67(337), 1972, pp. 187-191,
-       https://doi.org/10.120/01621459.1972.10481224
+       https://doi.org/10.1080/01621459.1972.10481224
     .. [2] T. Gneiting and A. E. Raftery, "Strictly Proper Scoring Rules,
        Prediction, and Estimation", *JASA* 102(477), 2007, section 6.2.
 
@@ -364,6 +364,9 @@ class ConformalRegressor(RegressorMixin, BaseEstimator):
         With ``spread``: :math:`\sigma_{min}` is this quantile of
         :math:`|e|` on the part that fits :math:`\sigma`, so that a small or
         negative fitted scale cannot shrink the interval to nothing.
+        ``scale_fraction``, ``scale_floor`` and ``min_samples`` are the
+        maintainers' choices, not published values (see the evidence
+        register of the documentation).
     random_state : int, numpy.random.Generator or None, optional
         Seed of the random splits.
 
@@ -412,7 +415,7 @@ class ConformalRegressor(RegressorMixin, BaseEstimator):
        Random World* (Springer, 2005), https://doi.org/10.1007/b106715
     .. [2] J. Lei et al., "Distribution-Free Predictive Inference for
        Regression", *JASA* 113(523), 2018,
-       https://doi.org/10.120/01621459.2017.1307116
+       https://doi.org/10.1080/01621459.2017.1307116
     .. [3] V. Taquet, V. Blot, T. Morzadec, L. Lacombe and N. Brunel,
        "MAPIE: an open-source library for distribution-free uncertainty
        quantification", 2022, https://arxiv.org/abs/2207.12274

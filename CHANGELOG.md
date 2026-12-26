@@ -21,7 +21,7 @@ change to them is announced here before it is released:
 
 ## [Unreleased]
 
-Current development version: `0.2.0.dev6`.
+Current development version: `0.2.0.dev7`.
 
 ### Added
 
@@ -72,6 +72,15 @@ Current development version: `0.2.0.dev6`.
   upper weighted median, always an observed value, in plain Python for short samples (a few
   microseconds) and NumPy for long ones. `comparable_median_value` uses it, so the definition
   is one.
+
+- Documentation: *Evidence for the additions* (`docs/evidence.rst`), a register of the
+  published sources, the maintainers' studies (design, criterion set before the run, outcome)
+  and the defaults that have no source, for every method added beyond the book.
+
+### Fixed
+
+- DOI links of Lei et al. (2018) and Winkler (1972) in `investval.intervals` and its user
+  guide page (`10.120/` instead of `10.1080/`).
 
 ### Changed
 

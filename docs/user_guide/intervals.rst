@@ -11,9 +11,9 @@ Prediction intervals for estimates
    Shafer, *Algorithmic Learning in a Random World*, 2005,
    https://doi.org/10.1007/b106715; J. Lei et al., "Distribution-Free
    Predictive Inference for Regression", *JASA* 2018,
-   https://doi.org/10.120/01621459.2017.1307116) and the interval score
+   https://doi.org/10.1080/01621459.2017.1307116) and the interval score
    of R. L. Winkler (*JASA* 1972,
-   https://doi.org/10.120/01621459.1972.10481224).
+   https://doi.org/10.1080/01621459.1972.10481224).
 
 An estimate of a rent or a price is a point; the person who acts on it
 needs a range. "80 000 a month" means one thing if the rent will almost
@@ -215,7 +215,7 @@ References
 * J. Lei, M. G'Sell, A. Rinaldo, R. J. Tibshirani and L. Wasserman,
   "Distribution-Free Predictive Inference for Regression", *Journal of the
   American Statistical Association* 113(523), 2018, pp. 1094-1111,
-  https://doi.org/10.120/01621459.2017.1307116
+  https://doi.org/10.1080/01621459.2017.1307116
 * H. Papadopoulos, K. Proedrou, V. Vovk and A. Gammerman, "Inductive
   Confidence Machines for Regression", *ECML 2002*,
   https://doi.org/10.1007/3-540-36755-1_29
@@ -224,7 +224,7 @@ References
   Research* 40, 2011, https://doi.org/10.1613/jair.3198
 * R. L. Winkler, "A Decision-Theoretic Approach to Interval Estimation",
   *Journal of the American Statistical Association* 67(337), 1972,
-  pp. 187-191, https://doi.org/10.120/01621459.1972.10481224
+  pp. 187-191, https://doi.org/10.1080/01621459.1972.10481224
 * T. Gneiting and A. E. Raftery, "Strictly Proper Scoring Rules,
   Prediction, and Estimation", *Journal of the American Statistical
   Association* 102(477), 2007, https://doi.org/10.1198/016214506000001437

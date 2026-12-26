@@ -63,6 +63,7 @@ themselves), so current numbers can be passed instead.
    api/index
    book_map
    book_errata
+   evidence
    glossary
    development/index
 

@@ -76,6 +76,10 @@ order.
 
    model_selection
 
+The pages below go beyond the book. The sources and studies behind each
+method, and the defaults that are conventions rather than measurements, are
+collected in :doc:`../evidence`.
+
 .. toctree::
    :maxdepth: 1
    :caption: Additions to the book
